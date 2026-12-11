@@ -1,0 +1,56 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments (conda)
+miniconda3/
+env/
+venv/
+.venv/
+
+# Environment / secrets
+.env
+.env.local
+
+# Audio / temp files
+*.wav
+*.mp3
+temp/
+
+# Модели ML (слишком большие для git — хранить локально / LFS / HuggingFace)
+*.safetensors
+*.gguf
+*.nemo
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.bin
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Логи и временные файлы
+questions.log
+*.partial
+temp/
+*.log
+.cache/
+
+# Chat ID (локальное состояние диалога)
+chat_id.txt
+
+# Рантайм-состояние GUI (тумблеры, триггеры, чувствительность) —
+# локальные настройки конкретной машины, не для git
+valera_config.json
+
+# Долговременная память диалогов (вопросы гостей) — только локально
+valera_memory.jsonl
+
+# PID-файл приложения (веб-пульт/GUI), создаётся run_all.sh
+.valera_app.pid
+.modelfile.sha

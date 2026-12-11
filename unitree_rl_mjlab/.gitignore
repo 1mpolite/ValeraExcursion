@@ -1,0 +1,30 @@
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local Python environments and package builds
+.venv/
+*.egg-info/
+/build/
+/dist/
+
+# IDE and local run outputs
+.idea
+.codex/
+skills
+outputs
+logs
+wandb
+MUJOCO_LOG.TXT
+deploy/robots/go2/build
+deploy/robots/g1/build
+deploy/robots/h1_2/build
+deploy/robots/h2/build
+deploy/robots/g1_23dof/build
+deploy/robots/r1/build
+deploy/robots/a2/build
+src/assets/motions/g1/dance1_subject2.npz
+simulate/build

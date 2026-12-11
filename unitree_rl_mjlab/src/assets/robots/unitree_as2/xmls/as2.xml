@@ -1,0 +1,150 @@
+<mujoco model="as2">
+  <compiler angle="radian" meshdir="assets" autolimits="true"/>
+
+  <default>
+    <default class="as2">
+      <site group="5" rgba="1 0 0 1"/>
+      <default class="visual">
+        <geom type="mesh" contype="0" conaffinity="0" group="2" density="0"/>
+      </default>
+      <default class="collision">
+        <geom group="3"/>
+      </default>
+    </default>
+  </default>
+
+  <asset>
+    <mesh name="base_link" file="base_link.stl"/>
+    <mesh name="FL_hip" file="fl_hip.stl"/>
+    <mesh name="FL_thigh" file="fl_thigh.stl"/>
+    <mesh name="FL_calf" file="fl_calf.stl"/>
+    <mesh name="FL_foot" file="fl_foot.stl"/>
+    <mesh name="FR_hip" file="fr_hip.stl"/>
+    <mesh name="FR_thigh" file="fr_thigh.stl"/>
+    <mesh name="FR_calf" file="fr_calf.stl"/>
+    <mesh name="FR_foot" file="fr_foot.stl"/>
+    <mesh name="RL_hip" file="rl_hip.stl"/>
+    <mesh name="RL_thigh" file="rl_thigh.stl"/>
+    <mesh name="RL_calf" file="rl_calf.stl"/>
+    <mesh name="RL_foot" file="rl_foot.stl"/>
+    <mesh name="RR_hip" file="rr_hip.stl"/>
+    <mesh name="RR_thigh" file="rr_thigh.stl"/>
+    <mesh name="RR_calf" file="rr_calf.stl"/>
+    <mesh name="RR_foot" file="rr_foot.stl"/>
+  </asset>
+
+  <worldbody>
+    <body name="base_link" childclass="as2" pos="0 0 0.5">
+      <inertial pos="0.045604 -0.0009 0.020368" quat="0.00794069 0.618593 0.00566881 0.785651" mass="8.8" diaginertia="0.152525 0.137384 0.037725"/>
+      <joint name="floating_base_joint" type="free"/>
+      <geom class="visual" rgba="0.79216 0.81961 0.93333 1" mesh="base_link"/>
+      <geom name="base1_collision" class="collision" size="0.1 0.112 0.07" pos="0 0 0.006" type="box" rgba="0.79216 0.81961 0.93333 1"/>
+      <geom name="base2_collision" class="collision" size="0.043" pos="0.283 0 0.078" rgba="0.79216 0.81961 0.93333 1"/>
+      <geom name="base3_collision" class="collision" size="0.045 0.03" pos="0.23 0 0.085" quat="0.667463 0 0.744643 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+      <site name="imu" pos="0 0 0"/>
+      <body name="FL_hip" pos="0.2119 0.06 0">
+        <inertial pos="-0.0046547 -0.0088505 3.4235e-05" quat="0.554825 0.563062 0.425623 0.440426" mass="0.695" diaginertia="0.000582434 0.000550283 0.000447303"/>
+        <joint name="FL_hip_joint" pos="0 0 0" axis="1 0 0" range="-0.785 0.785"/>
+        <geom class="visual" rgba="0.79216 0.81961 0.93333 1" mesh="FL_hip"/>
+        <body name="FL_thigh" pos="0 0.1054 0">
+          <inertial pos="-0.0060186 -0.024079 -0.0374" quat="0.987997 0.129345 0.0616652 0.0576939" mass="1.25" diaginertia="0.0061413 0.0057051 0.0012124"/>
+          <joint name="FL_thigh_joint" pos="0 0 0" axis="0 1 0" range="-2 3.492"/>
+          <geom class="visual" rgba="0.79216 0.81961 0.93333 1" mesh="FL_thigh"/>
+          <geom name="FL_thigh1_collision" class="collision" size="0.04 0.05" pos="0 -0.03 0" quat="0.707035 0.707179 0 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+          <geom name="FL_thigh2_collision" class="collision" size="0.0225 0.015 0.07" pos="-0.02 0 -0.09" quat="0.99875 0 0.0499792 0" type="box" rgba="0.79216 0.81961 0.93333 1"/>
+          <geom name="FL_thigh3_collision" class="collision" size="0.005 0.0175 0.02" pos="-0.02 0 -0.21" quat="0.926798 0 -0.375559 0" type="box" rgba="0.79216 0.81961 0.93333 1"/>
+          <body name="FL_calf" pos="0 0 -0.212">
+            <inertial pos="0.00652661 -6.44517e-08 -0.106839" quat="0.706867 -0.0184087 -0.0184087 0.706867" mass="0.265" diaginertia="0.00175128 0.00172619 5.73076e-05"/>
+            <joint name="FL_calf_joint" pos="0 0 0" axis="0 1 0" range="-2.7677 -0.8133"/>
+            <geom class="visual" rgba="0.79216 0.81961 0.93333 1" mesh="FL_calf"/>
+            <geom name="FL_calf1_collision" class="collision" size="0.013 0.025" pos="0.011 0 -0.08" quat="0.989864 0 -0.142018 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+            <geom name="FL_calf2_collision" class="collision" size="0.012 0.03" pos="0.0215 0 -0.13" quat="0.99875 0 -0.0499792 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+            <geom name="FL_calf3_collision" class="collision" size="0.012 0.0275" pos="0.02 0 -0.185" quat="0.997189 0 0.0749297 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+            <geom class="visual" pos="0 0 -0.21344" quat="1 0 0 0" rgba="0.69804 0.69804 0.69804 1" mesh="FL_foot"/>
+            <geom name="FL_foot_collision" class="collision" size="0.028" pos="0 0 -0.21344" rgba="0.69804 0.69804 0.69804 1"/>
+            <site name="FL" pos="0 0 -0.21344" size="0.028"/>
+          </body>
+        </body>
+      </body>
+      <body name="FR_hip" pos="0.2119 -0.06 0">
+        <inertial pos="-0.0046547 0.0088505 3.4234e-05" quat="0.440426 0.425623 0.563062 0.554825" mass="0.695" diaginertia="0.000582434 0.000550283 0.000447303"/>
+        <joint name="FR_hip_joint" pos="0 0 0" axis="1 0 0" range="-0.785 0.785"/>
+        <geom class="visual" rgba="0.79216 0.81961 0.93333 1" mesh="FR_hip"/>
+        <body name="FR_thigh" pos="0 -0.1054 0">
+          <inertial pos="-0.0060187 0.02408 -0.037399" quat="0.987996 -0.12935 0.0616633 -0.0577" mass="1.25" diaginertia="0.0061414 0.00570534 0.00121236"/>
+          <joint name="FR_thigh_joint" pos="0 0 0" axis="0 1 0" range="-2 3.492"/>
+          <geom class="visual" rgba="0.79216 0.81961 0.93333 1" mesh="FR_thigh"/>
+          <geom name="FR_thigh1_collision" class="collision" size="0.04 0.05" pos="0 0.03 0" quat="0.707035 0.707179 0 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+          <geom name="FR_thigh2_collision" class="collision" size="0.0225 0.015 0.07" pos="-0.02 0 -0.09" quat="0.99875 0 0.0499792 0" type="box" rgba="0.79216 0.81961 0.93333 1"/>
+          <geom name="FR_thigh3_collision" class="collision" size="0.005 0.0175 0.02" pos="-0.02 0 -0.21" quat="0.926798 0 -0.375559 0" type="box" rgba="0.79216 0.81961 0.93333 1"/>
+          <body name="FR_calf" pos="0 0 -0.212">
+            <inertial pos="0.00652661 -7.41026e-08 -0.106839" quat="0.706867 -0.0184087 -0.0184087 0.706867" mass="0.265" diaginertia="0.00175128 0.00172619 5.73076e-05"/>
+            <joint name="FR_calf_joint" pos="0 0 0" axis="0 1 0" range="-2.7677 -0.8133"/>
+            <geom class="visual" rgba="0.79216 0.81961 0.93333 1" mesh="FR_calf"/>
+            <geom name="FR_calf1_collision" class="collision" size="0.013 0.025" pos="0.011 0 -0.08" quat="0.989864 0 -0.142018 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+            <geom name="FR_calf2_collision" class="collision" size="0.012 0.03" pos="0.0215 0 -0.13" quat="0.99875 0 -0.0499792 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+            <geom name="FR_calf3_collision" class="collision" size="0.012 0.0275" pos="0.02 0 -0.185" quat="0.997189 0 0.0749297 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+            <geom class="visual" pos="0 0 -0.21344" quat="1 0 0 0" rgba="0.79216 0.81961 0.93333 1" mesh="FR_foot"/>
+            <geom name="FR_foot_collision" class="collision" size="0.028" pos="0 0 -0.21344" rgba="0.79216 0.81961 0.93333 1"/>
+            <site name="FR" pos="0 0 -0.21344" size="0.028"/>
+          </body>
+        </body>
+      </body>
+      <body name="RL_hip" pos="-0.2119 0.06 0">
+        <inertial pos="0.0046637 -0.0088505 -3.8901e-05" quat="0.439127 0.426151 0.562725 0.55579" mass="0.695" diaginertia="0.00058247 0.000550228 0.000447202"/>
+        <joint name="RL_hip_joint" pos="0 0 0" axis="1 0 0" range="-0.785 0.785"/>
+        <geom class="visual" rgba="0.79216 0.81961 0.93333 1" mesh="RL_hip"/>
+        <body name="RL_thigh" pos="0 0.1054 0">
+          <inertial pos="-0.0068766 -0.022228 -0.039019" quat="0.990443 0.118947 0.0612549 0.0334983" mass="1.25" diaginertia="0.00621983 0.0058049 0.00118897"/>
+          <joint name="RL_thigh_joint" pos="0 0 0" axis="0 1 0" range="-1.3 4.19"/>
+          <geom class="visual" rgba="0.79216 0.81961 0.93333 1" mesh="RL_thigh"/>
+          <geom name="RL_thigh1_collision" class="collision" size="0.04 0.05" pos="0 -0.03 0" quat="0.707035 0.707179 0 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+          <geom name="RL_thigh2_collision" class="collision" size="0.0225 0.015 0.07" pos="-0.02 0 -0.09" quat="0.99875 0 0.0499792 0" type="box" rgba="0.79216 0.81961 0.93333 1"/>
+          <geom name="RL_thigh3_collision" class="collision" size="0.005 0.0175 0.02" pos="-0.02 0 -0.21" quat="0.926798 0 -0.375559 0" type="box" rgba="0.79216 0.81961 0.93333 1"/>
+          <body name="RL_calf" pos="0 0 -0.212">
+            <inertial pos="0.00652661 -6.43322e-08 -0.106839" quat="0.706867 -0.0184087 -0.0184087 0.706867" mass="0.265" diaginertia="0.00175128 0.00172619 5.73076e-05"/>
+            <joint name="RL_calf_joint" pos="0 0 0" axis="0 1 0" range="-2.7677 -0.8133"/>
+            <geom class="visual" rgba="0.79216 0.81961 0.93333 1" mesh="RL_calf"/>
+            <geom name="RL_calf1_collision" class="collision" size="0.013 0.025" pos="0.011 0 -0.08" quat="0.989864 0 -0.142018 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+            <geom name="RL_calf2_collision" class="collision" size="0.012 0.03" pos="0.0215 0 -0.13" quat="0.99875 0 -0.0499792 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+            <geom name="RL_calf3_collision" class="collision" size="0.012 0.0275" pos="0.02 0 -0.185" quat="0.997189 0 0.0749297 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+            <geom class="visual" pos="0 0 -0.21344" quat="1 0 0 0" rgba="0.69804 0.69804 0.69804 1" mesh="RL_foot"/>
+            <geom name="RL_foot_collision" class="collision" size="0.028" pos="0 0 -0.21344" rgba="0.69804 0.69804 0.69804 1"/>
+            <site name="RL" pos="0 0 -0.21344" size="0.028"/>
+          </body>
+        </body>
+      </body>
+      <body name="RR_hip" pos="-0.2119 -0.06 0">
+        <inertial pos="0.0046637 0.0088505 -3.89e-05" quat="0.55579 0.562725 0.426151 0.439127" mass="0.695" diaginertia="0.00058247 0.000550228 0.000447202"/>
+        <joint name="RR_hip_joint" pos="0 0 0" axis="1 0 0" range="-0.785 0.785"/>
+        <geom class="visual" rgba="0.79216 0.81961 0.93333 1" mesh="RR_hip"/>
+        <body name="RR_thigh" pos="0 -0.1054 0">
+          <inertial pos="-0.0068763 0.022228 -0.039019" quat="0.990443 -0.118945 0.0612534 -0.0335016" mass="1.25" diaginertia="0.00621993 0.00580499 0.00118898"/>
+          <joint name="RR_thigh_joint" pos="0 0 0" axis="0 1 0" range="-1.3 4.19"/>
+          <geom class="visual" rgba="0.79216 0.81961 0.93333 1" mesh="RR_thigh"/>
+          <geom name="RR_thigh1_collision" class="collision" size="0.04 0.05" pos="0 0.03 0" quat="0.707035 0.707179 0 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+          <geom name="RR_thigh2_collision" class="collision" size="0.0225 0.015 0.07" pos="-0.02 0 -0.09" quat="0.99875 0 0.0499792 0" type="box" rgba="0.79216 0.81961 0.93333 1"/>
+          <geom name="RR_thigh3_collision" class="collision" size="0.005 0.0175 0.02" pos="-0.02 0 -0.21" quat="0.926798 0 -0.375559 0" type="box" rgba="0.79216 0.81961 0.93333 1"/>
+          <body name="RR_calf" pos="0 0 -0.212">
+            <inertial pos="0.00652661 -7.19383e-08 -0.106839" quat="0.706867 -0.0184087 -0.0184087 0.706867" mass="0.265" diaginertia="0.00175128 0.00172619 5.73076e-05"/>
+            <joint name="RR_calf_joint" pos="0 0 0" axis="0 1 0" range="-2.7677 -0.8133"/>
+            <geom class="visual" rgba="0.79216 0.81961 0.93333 1" mesh="RR_calf"/>
+            <geom name="RR_calf1_collision" class="collision" size="0.013 0.025" pos="0.011 0 -0.08" quat="0.989864 0 -0.142018 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+            <geom name="RR_calf2_collision" class="collision" size="0.012 0.03" pos="0.0215 0 -0.13" quat="0.99875 0 -0.0499792 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+            <geom name="RR_calf3_collision" class="collision" size="0.012 0.0275" pos="0.02 0 -0.185" quat="0.997189 0 0.0749297 0" type="cylinder" rgba="0.79216 0.81961 0.93333 1"/>
+            <geom class="visual" pos="0 0 -0.21344" quat="1 0 0 0" rgba="0.79216 0.81961 0.93333 1" mesh="RR_foot"/>
+            <geom name="RR_foot_collision" class="collision" size="0.028" pos="0 0 -0.21344" rgba="0.79216 0.81961 0.93333 1"/>
+            <site name="RR" pos="0 0 -0.21344" size="0.028"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <sensor>
+    <gyro site="imu" name="imu_ang_vel"/>
+    <velocimeter site="imu" name="imu_lin_vel"/>
+    <accelerometer site="imu" name="imu_lin_acc"/>
+    <subtreeangmom body="base_link" name="root_angmom"/>
+  </sensor>
+</mujoco>

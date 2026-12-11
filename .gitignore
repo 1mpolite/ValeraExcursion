@@ -1,0 +1,12 @@
+# Локальные настройки, журналы и данные диалогов
+.env
+.env.*
+!.env.example
+.aws/
+.codex/
+.agents/
+__pycache__/
+.venv/
+/VALERA_PROJECT/LOGII*.txt
+/VALERA_PROJECT/mirea-duplicates-*.json.gz
+/VALERA_PROJECT/WebRAgent/searxng/settings.yml
