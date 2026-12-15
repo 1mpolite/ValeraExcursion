@@ -270,17 +270,6 @@ activate UI
 UI -> Routes: chat_query()
 activate Routes
 
-' Add user message to chat
-Routes -> Chat: add_message('user', query)
-activate Chat
-Chat -> ChatService: add_message()
-activate ChatService
-ChatService -> DB: Store user message
-ChatService --> Chat: Confirm
-deactivate ChatService
-Chat --> Routes: Confirm
-deactivate Chat
-
 ' Get previous chat context
 Routes -> Chat: get_context()
 activate Chat
@@ -290,6 +279,21 @@ ChatService -> DB: Retrieve previous messages
 ChatService --> Chat: Return formatted context
 deactivate ChatService
 Chat --> Routes: Return context
+deactivate Chat
+
+' Add user message to chat
+Routes -> Chat: add_message('user', query)
+activate Chat
+Chat -> ChatService: add_message()
+activate ChatService
+ChatService -> DB: Store user message
+ChatService --> Chat: Confirm
+deactivate ChatService
+opt First user question with a default chat title
+    Chat -> ChatService: update_chat_title(shortened question)
+    ChatService -> DB: Update chat title
+end
+Chat --> Routes: Confirm
 deactivate Chat
 
 ' Process query based on selected options
@@ -317,23 +321,6 @@ ChatService -> DB: Store assistant message
 ChatService --> Chat: Confirm
 deactivate ChatService
 deactivate Chat
-
-' Generate title for new chats
-alt First message in chat
-    Routes -> Chat: generate_title()
-    activate Chat
-    Chat -> ChatService: generate_chat_title()
-    activate ChatService
-    ChatService -> LLM: Generate title from first message
-    activate LLM
-    LLM --> ChatService: Return title
-    deactivate LLM
-    ChatService -> DB: Update chat title
-    ChatService --> Chat: Return title
-    deactivate ChatService
-    Chat --> Routes: Confirm
-    deactivate Chat
-end
 
 Routes --> UI: Send final response
 deactivate Routes

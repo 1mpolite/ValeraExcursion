@@ -309,26 +309,22 @@ ensure_model() {
     # Модель пересоздаётся не только когда её нет, но и когда изменился Modelfile
     # (иначе новый промпт/базовая модель не применялись бы без ручного ollama create).
     local sha_file="$SCRIPT_DIR/.modelfile.sha"
-    local cur_sha=""
-    [ -f "$MODELFILE_PATH" ] && cur_sha="$(sha256sum "$MODELFILE_PATH" | cut -d' ' -f1)"
-    local old_sha=""
-    [ -f "$sha_file" ] && old_sha="$(cat "$sha_file" 2>/dev/null)"
+    local cur_sha old_sha="" base_model
+    [[ -s "$MODELFILE_PATH" ]] || { echo "Не найден $MODELFILE_PATH" >&2; return 1; }
+    cur_sha="$(sha256sum "$MODELFILE_PATH" | cut -d' ' -f1)"
+    [[ ! -f "$sha_file" ]] || old_sha="$(cat "$sha_file")"
 
-    if ollama list 2>/dev/null | grep -q "$OLLAMA_MODEL_NAME" && [ "$cur_sha" = "$old_sha" ]; then
-        echo "[Ollama] Модель $OLLAMA_MODEL_NAME актуальна."
-    else
-        echo "[Ollama] Создаю/обновляю $OLLAMA_MODEL_NAME из $MODELFILE_PATH..."
-        if [ -f "$MODELFILE_PATH" ]; then
-            if ollama create "$OLLAMA_MODEL_NAME" -f "$MODELFILE_PATH"; then
-                echo "$cur_sha" > "$sha_file"
-                echo "  ✓ Модель $OLLAMA_MODEL_NAME создана"
-            else
-                echo "  ⚠️ Не удалось создать модель (нет базовой модели? ollama pull gemma4:12b). Использую то, что есть."
-            fi
-        else
-            echo "  ⚠️ Modelfile не найден ($MODELFILE_PATH). Модель не создана."
+    if ! ollama show "$OLLAMA_MODEL_NAME" >/dev/null 2>&1 || [[ "$cur_sha" != "$old_sha" ]]; then
+        base_model="$(awk 'toupper($1) == "FROM" { print $2; exit }' "$MODELFILE_PATH")"
+        [[ -n "$base_model" ]] || { echo "В Modelfile отсутствует FROM" >&2; return 1; }
+        if ! ollama show "$base_model" >/dev/null 2>&1; then
+            echo "[Ollama] Скачиваю $base_model для первого запуска…"
+            ollama pull "$base_model" || return 1
         fi
+        ollama create "$OLLAMA_MODEL_NAME" -f "$MODELFILE_PATH" || return 1
+        printf '%s\n' "$cur_sha" > "$sha_file"
     fi
+    echo "[Ollama] Модель $OLLAMA_MODEL_NAME готова."
 }
 
 # ---------------------------------------------------------------------------
@@ -353,14 +349,26 @@ plan_gpus() {
 # ---------------------------------------------------------------------------
 start_fish_speech() {
     local url="http://127.0.0.1:$FISH_SPEECH_PORT" status i gpu
-    export FISH_SPEECH_URL="$url"
-    fish_warmup() {
+    local -a codec_flags=()
+    case "${FISH_SPEECH_CODEC_DEVICE:-gpu}" in
+        cpu) codec_flags=(--codec-cpu) ;;
+        gpu) codec_flags=(--codec-follow-backend) ;;
+        auto) ;;
+        *) echo "[Fish Speech] FISH_SPEECH_CODEC_DEVICE должен быть cpu, gpu или auto." >&2; return 1 ;;
+    esac
+    export FISH_SPEECH_URL="$url" FISH_SPEECH_VOICE_DIR
+    fish_warmup() (
+        set -e
+        local pcm
+        pcm="$(mktemp "${TMPDIR:-/tmp}/valera-fish-prewarm.XXXXXX")"
+        trap 'rm -f -- "$pcm"' EXIT
         curl --noproxy '*' --fail --silent --show-error --max-time 180 "$url/generate" \
-            -F 'text=Здравствуйте.' -F 'voice=valera' \
-            -F "voice_dir=$FISH_SPEECH_VOICE_DIR" \
-            -F 'params={"stream":true,"output_format":"pcm_s16le","max_new_tokens":64,"verbose":false}' \
-            -o /dev/null
-    }
+            --form-string 'text=Здравствуйте.' --form-string 'voice=valera' \
+            --form-string "voice_dir=$FISH_SPEECH_VOICE_DIR" \
+            --form-string 'params={"stream":true,"chunked":false,"output_format":"pcm_s16le","max_new_tokens":96,"verbose":false}' \
+            -o "$pcm" || return 1
+        python3 "$SCRIPT_DIR/fish_speech_service/pcm_check.py" "$pcm" --rate "${FISH_SPEECH_SAMPLE_RATE:-44100}"
+    )
     status="$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$url/generate" 2>/dev/null || true)"
     if [[ "$status" != "000" && -n "$status" ]]; then
         echo "[Fish Speech] Сервер уже слушает порт $FISH_SPEECH_PORT; прогреваю профиль голоса."
@@ -373,8 +381,8 @@ start_fish_speech() {
         echo "[Fish Speech] Не найдены бинарник или модель. Подготавливаю S2 Pro…"
         ( activate_valera_env "$MIC_ENV_NAME" && bash "$SCRIPT_DIR/fish_speech_service/setup.sh" ) || return 1
     fi
-    [[ -s "${FISH_SPEECH_REFERENCE:-$FISH_SPEECH_VOICE_DIR/valera.wav}" ]] || {
-        echo "[Fish Speech] Нет записи вашего голоса. Запустите fish_speech_service/setup.sh." >&2
+    [[ -s "$FISH_SPEECH_VOICE_DIR/valera.s2voice" ]] || {
+        echo "[Fish Speech] Не найден голосовой профиль: $FISH_SPEECH_VOICE_DIR/valera.s2voice." >&2
         return 1
     }
 
@@ -384,7 +392,7 @@ start_fish_speech() {
     mkdir -p "$SCRIPT_DIR/logs"
     "$FISH_SPEECH_BIN" --model "$FISH_SPEECH_MODEL" --tokenizer "$FISH_SPEECH_TOKENIZER" \
         --server --host 127.0.0.1 --port "$FISH_SPEECH_PORT" --vulkan "$gpu" \
-        --codec-follow-backend --threads "${FISH_SPEECH_THREADS:-8}" \
+        "${codec_flags[@]}" --threads "${FISH_SPEECH_THREADS:-8}" \
         >>"$SCRIPT_DIR/logs/fish-speech.log" 2>&1 &
     FISH_SPEECH_PID=$!
     FISH_SPEECH_OWNED=1
@@ -489,6 +497,24 @@ echo "============================================"
 
 # 1. Инициализация conda
 echo ""
+for command_name in docker ollama curl; do
+    command -v "$command_name" >/dev/null || {
+        echo "Не найдена команда $command_name. См. быстрый старт в README.md." >&2
+        exit 1
+    }
+done
+docker compose version >/dev/null
+docker info >/dev/null
+case "$RUN_MODE" in
+    web|voice|voice-fast|gui)
+        for command_name in arecord aplay; do
+            command -v "$command_name" >/dev/null || {
+                echo "Не найдена команда $command_name. Установите alsa-utils." >&2
+                exit 1
+            }
+        done
+        ;;
+esac
 echo "[1/5] Инициализация conda..."
 #
 # ВАЖНО: conda может отсутствовать в PATH.
@@ -531,6 +557,10 @@ echo "[2/5] Проверка Conda-окружений..."
 create_env_if_missing() {
     local env_name="$1"
     local env_file="$2"
+    command -v conda >/dev/null || {
+        echo "Для режима $RUN_MODE установите Miniconda." >&2
+        return 1
+    }
     if ! conda env list | grep -q "^$env_name "; then
         echo "  Окружение '$env_name' не найдено. Создаём из $env_file..."
         conda env create -f "$env_file"
@@ -578,12 +608,8 @@ else
     # контекстом обрываются VPN — отсюда 500 на /api/generate и «зависший»
     # поиск по базе знаний.
     #
-    # OLLAMA_MAX_LOADED_MODELS=2 — ДВЕ модели в памяти одновременно:
-    #   • основная (26B, ~21 ГБ на двух картах) отвечает на вопросы;
-    #   • быстрая (3B, ~2 ГБ, phrase_gate.py) решает, договорил ли гость,
-    #     и ведёт смысловую сводку разговора.
-    #   Две модели нужны, чтобы гейт не выгружал основную (иначе каждый вопрос
-    #   начинался бы с холодной загрузки 26B ~20 с).
+    # Второй слот доступен для отдельной модели разбора плана обсуждения.
+    # Конец фразы и историю обрабатывает Python без запросов к Ollama.
     # OLLAMA_NUM_PARALLEL=1 — один запрос за раз: голосовому роботу больше не
     # нужно, а лишние слоты только делят контекст и память.
     # OLLAMA_KEEP_ALIVE=-1 — модели не выгружаются между вопросами.
@@ -621,6 +647,10 @@ fi
 echo ""
 echo "[4/5] Запуск WebRAgent через Docker Compose..."
 cd "$WEBRAGENT_DIR"
+if [[ ! -f .env ]]; then
+    (umask 077; sed '/^FLASK_SECRET_KEY=/d' .env.example > .env
+     printf 'FLASK_SECRET_KEY=%s\n' "$(python3 -c 'import secrets; print(secrets.token_hex(32))')" >> .env)
+fi
 if [ -n "$PROXY" ]; then
     echo "  🌐 Прокси для SearXNG (исходящие запросы к поисковикам): $PROXY"
     # Внутри контейнера searxng хост доступен как host.docker.internal,
@@ -634,8 +664,18 @@ fi
 cd "$SCRIPT_DIR"
 
 # Даём сервисам время подняться
-echo "Ожидание запуска сервисов (5 секунд)..."
-sleep 5
+echo "Ожидаю WebRAgent и Qdrant…"
+for attempt in $(seq 1 60); do
+    if curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:5000/auth/login >/dev/null 2>&1 &&
+       curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:6333/readyz >/dev/null 2>&1; then
+        break
+    fi
+    if [[ "$attempt" == 60 ]]; then
+        echo "WebRAgent или Qdrant не готовы. Проверьте docker compose logs в WebRAgent." >&2
+        exit 1
+    fi
+    sleep 2
+done
 
 # Перед стартом приложения убеждаемся, что база знаний залита полностью.
 case "$RUN_MODE" in

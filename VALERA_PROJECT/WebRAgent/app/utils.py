@@ -24,6 +24,25 @@ import json
 CONTEXT_PREVIEW_CHARS = 2000
 
 
+HISTORY_MESSAGES = 20
+
+
+def recent_messages(messages):
+    """Предыдущие реплики гостя и Валеры, без системных инструкций клиента."""
+    if not isinstance(messages, list):
+        return []
+    history = []
+    for msg in reversed(messages):
+        if not isinstance(msg, dict) or msg.get("role") not in ("user", "assistant"):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str) and content.strip():
+            history.append({"role": msg["role"], "content": content.strip()[:600]})
+            if len(history) == HISTORY_MESSAGES:
+                break
+    return history[::-1]
+
+
 def parse_conversation_context(raw):
     """Разбирает переданную клиентом историю диалога."""
     if not raw:
@@ -34,12 +53,7 @@ def parse_conversation_context(raw):
         return None
     if not isinstance(messages, list):
         return None
-    return [
-        {"role": msg["role"], "content": msg["content"].strip()[:600]}
-        for msg in messages[-8:]
-        if isinstance(msg, dict) and msg.get("role") in ("user", "assistant")
-        and isinstance(msg.get("content"), str) and msg["content"].strip()
-    ]
+    return recent_messages(messages)
 
 
 def slim_result(result, context_chars: int = CONTEXT_PREVIEW_CHARS):

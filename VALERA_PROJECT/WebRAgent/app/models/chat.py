@@ -1,6 +1,8 @@
+import textwrap
 import uuid
 from datetime import datetime
-from app.services.chat_service import ChatService
+from app.services.chat_service import ChatService, default_chat_title
+from app.utils import HISTORY_MESSAGES
 
 class Chat:
     """Model representing a chat conversation"""
@@ -62,6 +64,13 @@ class Chat:
         )
         if message_id:
             self.message_count += 1
+            if (self.message_count == 1 and role == "user"
+                    and (not self.title or self.title == default_chat_title(self.created_at))):
+                # Сохраняем ручные названия. Используем исходный вопрос, включая прямой диалог.
+                question = " ".join(content.split())
+                if question:
+                    title = textwrap.shorten(question, width=60, placeholder="…")
+                    self.update_title(title if title != "…" else question[:59] + "…")
             self.updated_at = datetime.utcnow()
             return message_id
         return None
@@ -72,7 +81,7 @@ class Chat:
             self.chat_id, limit=limit, before_id=before_id
         )
     
-    def get_context(self, message_limit=10):
+    def get_context(self, message_limit=HISTORY_MESSAGES):
         """Get chat context for a follow-up query"""
         return self.service.get_chat_context(
             self.chat_id, message_limit=message_limit
@@ -84,13 +93,6 @@ class Chat:
         if success:
             self.title = new_title
         return success
-    
-    def generate_title(self, llm_service):
-        """Generate a title for the chat using LLM"""
-        title = self.service.generate_chat_title(self.chat_id, llm_service)
-        if title:
-            self.title = title
-        return title
     
     def delete(self):
         """Delete the chat and all its messages"""

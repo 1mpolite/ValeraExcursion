@@ -67,6 +67,22 @@ ssh unitree@192.168.1.196 'cd ~/valera && cmake -S h1_gestures -B h1_gestures/bu
 
 Интерфейс и карта суставов взяты из [примера Unitree Arm SDK для H1](https://github.com/unitreerobotics/unitree_sdk2/blob/main/example/h1/high_level/h1_arm_sdk_dds_example.cpp).
 
+## Разговор с ProAct в симуляции
+
+При работающих сервере ProAct на порту 32568 и просмотрщике `proact_live.py`
+на порту 32569 откройте отдельный терминал для Валеры.
+
+```bash
+cd ~/ValeraProject/VALERA_PROJECT
+VALERA_H1_SIM=1 VALERA_PROACT_H1=0 VALERA_ROBOT_GESTURES=0 \
+  FISH_SPEECH_GPU=1 TTS_PARALLEL_SENTENCES=1 ./run_all.sh web --keep-ollama
+```
+
+Пока звучит текущая фраза, Fish Speech синтезирует следующую, а просмотрщик
+заранее готовит её жест. Движение начинается по сигналу звукового устройства.
+Базовая пауза `TTS_SENTENCE_PAUSE_MS` составляет 260 мс. Если звук или жест
+задержались, Валера учитывает время ожидания при расчёте паузы.
+
 ## Живые жесты ProAct на физическом H1
 
 Речь, генерация и перенос поз G1 на H1 работают на MSI1. На H1 достаточно

@@ -8,7 +8,6 @@ from app.services.rag_service import RAGService
 from app.services.agent_search_service import AgentSearchService
 from app.services.searxng_service import SearXNGService
 from app.services.web_search_agent_service import WebSearchAgentService
-from app.services.llm_service import LLMFactory
 from app.utils import slim_result, estimate_size, parse_conversation_context
 
 # Логгер на уровне модуля. Объявлять его внутри функции нельзя: ниже по коду
@@ -22,12 +21,11 @@ chat_bp = Blueprint('chat', __name__, url_prefix='/chat')
 def _save_question_and_get_context(chat, query):
     original = (request.form.get("original_query") or query).strip() or query
     metadata = {"search_query": query} if original != query else None
-    chat.add_message("user", original, metadata)
+    # Сначала берём историю, чтобы текущий вопрос не вытеснял двадцатую реплику.
     context = parse_conversation_context(request.form.get("conversation_context"))
     if context is None:
         context = chat.get_context()
-        if metadata and context and context[-1].get("role") == "user":
-            context = context[:-1]
+    chat.add_message("user", original, metadata)
     return original, context
 
 
@@ -186,14 +184,6 @@ def chat_query(chat_id):
         
         chat.add_message('assistant', assistant_response, metadata)
         
-        # Первый обмен — генерируем название чата. Раньше это был ЕЩЁ ОДИН синхронный вызов LLM
-        # перед ответом (гость ждал лишние секунды); теперь — в фоне.
-        if chat.message_count <= 2:
-            import threading
-            threading.Thread(
-                target=lambda: chat.generate_title(LLMFactory.create_llm_service()), daemon=True
-            ).start()
-            
         # Process the response
         import markdown
         if 'response' in result:
@@ -234,7 +224,6 @@ def query_chat_stream(chat_id):
     Работает только для поиска по коллекции; веб-поиск и агентный поиск — через обычный /query.
     """
     import json as _json
-    import threading
     from flask import Response, stream_with_context
 
     chat = Chat.get(chat_id)
@@ -272,11 +261,6 @@ def query_chat_stream(chat_id):
             return
         if full:
             chat.add_message('assistant', full, {'search_type': 'document', 'collection_id': collection_id, 'stream': True})
-            if chat.message_count <= 2:
-                # Название чата генерирует LLM — отдельным потоком, чтобы не задерживать ответ.
-                threading.Thread(
-                    target=lambda: chat.generate_title(LLMFactory.create_llm_service()), daemon=True
-                ).start()
 
     resp = Response(stream_with_context(generate()), mimetype='application/x-ndjson')
     resp.headers['Cache-Control'] = 'no-cache'

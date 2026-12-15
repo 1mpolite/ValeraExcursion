@@ -92,7 +92,9 @@ class AssistantRunner:
         if self.assistant is not None:
             gate = getattr(self.assistant, "gate", None)
             if gate is not None:
-                gate_digest = gate.digest or ""
+                # Поле старого API пульта. Показываем недавние вопросы без запроса к LLM.
+                history = getattr(self.assistant, "_conversation_history", [])
+                gate_digest = " ".join(m["content"] for m in history if m["role"] == "user")[-600:]
                 gate_model = gate.model
                 gate_enabled = bool(gate.enabled)
         return {
@@ -100,8 +102,7 @@ class AssistantRunner:
             "error": self.error,
             "uptime_sec": (time.time() - self.started_at) if self.started_at and self.running else 0,
             "chat": self.runtime.get_current_chat(),
-            # Смысловой гейт конца фразы (быстрая модель) — для страницы /rules
-            # и пульта: видно, что робот «помнит» разговор целиком.
+            # Для совместимости с пультом показываем недавние вопросы и модель разбора плана.
             "gate": {
                 "enabled": gate_enabled,
                 "model": gate_model,
@@ -263,7 +264,7 @@ def create_app(runtime=None, runner=None):
             "error": asst.get("error"),
             "mic": round(mic, 4),
             "uptime": int(asst.get("uptime_sec") or 0),
-            # Смысловая сводка разговора (быстрая модель) — что робот помнит.
+            # Последние вопросы из текущего чата.
             "gate_digest": gate.get("digest") or "",
             "gate_enabled": bool(gate.get("enabled")),
         })
@@ -453,7 +454,9 @@ def create_app(runtime=None, runner=None):
             return jsonify({"ok": False, "error": "Введите текст для озвучки"}), 400
         rate = SAMPLE_RATE
         try:
-            pcm = get_fish_speech_client().synthesize(text)
+            pcm = get_fish_speech_client().synthesize(
+                text, use_cache=rt.feature("use_answer_cache", default=True),
+            )
         except FishSpeechError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 503
         if not pcm:
@@ -565,16 +568,6 @@ def create_app(runtime=None, runner=None):
                 "ok": False,
                 "error": data.get("error") or "Не удалось переключить провайдера",
             }), 400
-
-        # Сбрасываем кэш провайдера в ассистенте, чтобы он сразу увидел смену
-        # (иначе до минуты продолжал бы считать модель локальной и пересказывать
-        # ответ через 3B — а это портит факты облачной модели).
-        try:
-            assistant = getattr(asst_runner, "assistant", None)
-            if assistant is not None:
-                assistant._provider_cache = None
-        except Exception:  # noqa: BLE001
-            pass
 
         log.info("LLM-провайдер переключён на %s", provider)
         return jsonify({"ok": True, "provider": provider})
@@ -875,21 +868,21 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <aside class="side">
     <div class="brand">
       <div class="logo">V</div>
-      <div><h1>Валера</h1><p>ассистент лаборатории<br>РТУ МИРЭА · Unitree H1</p></div>
+      <div><h1>Валера</h1><p><span class="org">ассистент лаборатории</span>РТУ МИРЭА · Unitree H1</p></div>
     </div>
-    <nav class="tabs">
-      <button class="tab active" data-pane="main"><span class="ico">🏠</span>Главная</button>
-      <button class="tab" data-pane="sound"><span class="ico">🎙</span>Звук</button>
-      <button class="tab" data-pane="ai"><span class="ico">🧠</span>ИИ и голос</button>
-      <button class="tab" data-pane="devices"><span class="ico">🔌</span>Устройства</button>
-      <button class="tab" data-pane="triggers"><span class="ico">⚡</span>Триггеры</button>
-      <button class="tab" data-pane="chats"><span class="ico">💬</span>Чаты</button>
-      <button class="tab" data-pane="log"><span class="ico">📜</span>Журнал</button>
-      <button class="tab" data-pane="system"><span class="ico">🖥</span>Система</button>
+    <nav class="tabs" aria-label="Разделы пульта">
+      <button class="tab active" data-pane="main"><span class="ico"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 11 12 3 21 11V21H15V14H9V21H3Z"/></svg></span>Главная</button>
+      <button class="tab" data-pane="sound"><span class="ico"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/></svg></span>Звук</button>
+      <button class="tab" data-pane="ai"><span class="ico"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3M5 12h1m3-3v6m3-9v12m3-9v6m3-3h1"/></svg></span>ИИ и голос</button>
+      <button class="tab" data-pane="devices"><span class="ico"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 3v5m10-5v5M5 8h14v4a7 7 0 0 1-14 0zM12 19v3"/></svg></span>Устройства</button>
+      <button class="tab" data-pane="triggers"><span class="ico"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 2 4 14h7l-1 8 10-13h-7z"/></svg></span>Триггеры</button>
+      <button class="tab" data-pane="chats"><span class="ico"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 16q-2-2-2-6 1-7 10-7 10 0 10 8 0 8-11 8H9l-6 3zM7 9h10M7 13h6"/></svg></span>Чаты</button>
+      <button class="tab" data-pane="log"><span class="ico"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 8h8M8 12h8M8 16h4"/></svg></span>Журнал</button>
+      <button class="tab" data-pane="system"><span class="ico"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM8 22h8m-4-4v4M5 12h3l2-4 3 7 2-4h4"/></svg></span>Система</button>
     </nav>
     <div class="side-foot">
-      <a href="/rules" target="_blank" title="Памятка для гостей на второй экран">📋 Правила для гостей</a>
-      <button id="btnTheme" title="Сменить тему">🌓 Тема</button>
+      <a href="/rules" target="_blank" rel="noopener" aria-label="Правила для гостей" title="Памятка для гостей на второй экран"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 3H4v18h16V9M14 3v6h6L14 3ZM8 12h8M8 16h5"/></svg>Правила для гостей</a>
+      <button id="btnTheme" aria-label="Тема" title="Сменить тему"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM12 2v20M16 6v12M19 9v6"/></svg>Тема</button>
     </div>
   </aside>
 
@@ -898,24 +891,25 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="title"><h1 id="pageTitle">Главная</h1><small id="pageSub">состояние и последний диалог</small></div>
       <span class="pill"><span class="dot" id="dot"></span><span id="stateTxt">остановлен</span></span>
       <span class="pill" id="chatPill" title="Активный чат (контекст диалога)"><span id="chatTxt">чат: —</span></span>
-      <button class="pri big" id="btnStart">▶ Запустить</button>
-      <button class="dgr big" id="btnStop" disabled>■ Остановить</button>
+      <button class="pri big" id="btnStart"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 4v16l13-8Z"/></svg>Запустить</button>
+      <button class="dgr big" id="btnStop" disabled><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 5h14v14H5Z"/></svg>Остановить</button>
     </header>
 
     <!-- ============ ГЛАВНАЯ ============ -->
     <div class="pane active" id="pane-main">
       <div class="hero">
-      <div class="hero-ico" id="heroIco">⏹</div>
+      <svg class="weave" viewBox="0 0 560 220" preserveAspectRatio="none" aria-hidden="true"><path d="M-15 180 C170 180 156 45 280 70 S482 192 582 -5"/><path d="M-15 184 C170 177 156 39 280 75 S482 184 582 -1"/><path d="M-15 188 C170 174 156 33 280 80 S482 176 582 3"/><path d="M-15 192 C170 171 156 27 280 85 S482 168 582 7"/><path d="M-15 196 C170 168 156 21 280 90 S482 160 582 11"/><path d="M-15 200 C170 165 156 15 280 95 S482 152 582 15"/><path d="M-15 204 C170 162 156 9 280 100 S482 144 582 19"/><path d="M-15 208 C170 159 156 3 280 105 S482 136 582 23"/><path d="M-15 212 C170 156 156 -3 280 110 S482 128 582 27"/><path d="M-15 216 C170 153 156 -9 280 115 S482 120 582 31"/><path d="M-15 220 C170 150 156 -15 280 120 S482 112 582 35"/><path d="M-15 224 C170 147 156 -21 280 125 S482 104 582 39"/><path d="M-15 228 C170 144 156 -27 280 130 S482 96 582 43"/><path d="M-15 232 C170 141 156 -33 280 135 S482 88 582 47"/><path d="M-15 236 C170 138 156 -39 280 140 S482 80 582 51"/></svg>
+      <div class="hero-ico" id="heroIco" aria-hidden="true"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 5h14v14H5Z"/></svg></div>
       <div class="hero-txt">
         <div class="k">Состояние робота</div>
         <div class="v" id="heroState">Ассистент остановлен</div>
         <div class="s" id="heroSub">Нажмите «Запустить», чтобы Валера начал слушать</div>
       </div>
-      <div style="display:flex;gap:var(--sp-2);flex-wrap:wrap">
-        <div class="metric" style="min-width:120px">
+      <div class="readings">
+        <div class="metric">
           <div class="k">Время работы</div><div class="v" id="heroUptime">—</div>
         </div>
-        <div class="metric" style="min-width:150px">
+        <div class="metric">
           <div class="k">Уровень микрофона</div><div class="v" id="heroMic">—</div>
         </div>
       </div>
@@ -946,11 +940,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="grid cols">
         <div class="stack"><div class="card">
           <h2>Чувствительность</h2>
-          <label class="f">Порог VAD (ниже = чувствительнее)</label>
+          <label class="f" for="sThr">Порог VAD (ниже = чувствительнее)</label>
           <div class="row"><input type="range" id="sThr" min="0.05" max="0.9" step="0.01"><span class="val" id="vThr"></span></div>
-          <label class="f">Пауза тишины, сек</label>
+          <label class="f" for="sSil">Пауза тишины, сек</label>
           <div class="row"><input type="range" id="sSil" min="0.3" max="3" step="0.05"><span class="val" id="vSil"></span></div>
-          <label class="f">Мин. длина фразы, сек</label>
+          <label class="f" for="sMin">Мин. длина фразы, сек</label>
           <div class="row"><input type="range" id="sMin" min="0.2" max="3" step="0.05"><span class="val" id="vMin"></span></div>
         </div></div>
         <div class="stack"><div class="card">
@@ -983,7 +977,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <h2>Модель ИИ <span class="tag" id="modelTag">Ollama</span></h2>
 
           <!-- Выбор провайдера: локальная (Ollama) ↔ облачная (DeepSeek) -->
-          <label class="f">Движок ответов</label>
+          <label class="f" for="selProvider">Движок ответов</label>
           <div class="row" style="margin-bottom:var(--sp-2)">
             <select id="selProvider">
               <option value="ollama">Локальная — Ollama (быстро, без интернета)</option>
@@ -998,7 +992,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
           <hr style="border:none;border-top:1px solid var(--border);margin:var(--sp-3) 0">
 
-          <label class="f">Локальная модель Ollama</label>
+          <label class="f" for="selModel">Локальная модель Ollama</label>
           <div class="row">
             <select id="selModel"></select>
             <button class="pri" id="btnSaveModel">Применить</button>
@@ -1007,7 +1001,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
             мгновенно; <b>true_valera</b> (8B) — умнее, но медленнее. Смена
             применится к следующему ответу, перезапуск не нужен.</small>
           <div class="row" style="margin-top:var(--sp-2)">
-            <button class="sm" id="btnWarmModel">🔥 Прогреть модель</button>
+            <button class="sm" id="btnWarmModel"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2c1 6-7 8-7 13a7 7 0 0 0 14 0c0-3-1-5-3-7l-1 4c0-5-1-7-3-10Z"/></svg>Прогреть модель</button>
             <span class="muted" id="modelStatus"></span>
           </div>
         </div>
@@ -1015,7 +1009,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <h2>Голос озвучки <span class="tag" id="ttsTag">Fish Speech</span></h2>
           <label class="f">Fish Speech S2 Pro · ваш голос</label>
           <div class="row">
-            <button class="sm" id="btnPreviewTts">▶ Прослушать</button>
+            <button class="sm" id="btnPreviewTts"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 4v16l13-8Z"/></svg>Прослушать</button>
           </div>
           <small class="muted" id="ttsInfo"></small>
           <span class="muted" id="ttsStatus"></span>
@@ -1027,21 +1021,21 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="grid cols-3">
       <div class="card">
         <h2>Микрофон (ввод)</h2>
-        <label class="f">Устройство захвата</label>
+        <label class="f" for="selIn">Устройство захвата</label>
         <select id="selIn"></select>
         <small class="muted">Список из <code>arecord -L</code>. Если микрофон не подключён —
           выберите устройство после подключения и нажмите «Обновить».</small>
       </div>
       <div class="card">
         <h2>Колонки (вывод)</h2>
-        <label class="f">Устройство воспроизведения</label>
+        <label class="f" for="selOut">Устройство воспроизведения</label>
         <select id="selOut"></select>
         <small class="muted">Список из <code>aplay -L</code>. Голос Валеры пойдёт
           именно сюда (например, на DIN-выход к роботу).</small>
       </div>
       <div class="card">
         <h2>Сетевой интерфейс</h2>
-        <label class="f">Интерфейс для связи с роботом</label>
+        <label class="f" for="selNic">Интерфейс для связи с роботом</label>
         <select id="selNic"></select>
         <small class="muted">Через этот интерфейс уходят команды роботу
           (Unitree H1). Виртуальные интерфейсы скрыты.</small>
@@ -1072,17 +1066,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="card" style="margin-top:var(--sp-3)">
       <h2>Новое / редактирование правила</h2>
       <div class="grid cols-3">
-        <div><label class="f">Ключевое слово</label><input type="text" id="tPhrase" placeholder="Привет"></div>
-        <div><label class="f">Сравнение</label>
+        <div><label class="f" for="tPhrase">Ключевое слово</label><input type="text" id="tPhrase" placeholder="Привет"></div>
+        <div><label class="f" for="tMatch">Сравнение</label>
           <select id="tMatch">
             <option value="contains">содержит (по умолчанию)</option>
             <option value="word">целое слово</option>
             <option value="equals">точное совпадение</option>
             <option value="regex">регулярное выражение</option>
           </select></div>
-        <div><label class="f">Кулдаун, сек</label><input type="number" id="tCool" value="5" min="0" step="0.5"></div>
+        <div><label class="f" for="tCool">Кулдаун, сек</label><input type="number" id="tCool" value="5" min="0" step="0.5"></div>
       </div>
-      <label class="f">Команда (curl)</label>
+      <label class="f" for="tCmd">Команда (curl)</label>
       <textarea id="tCmd" placeholder="curl -s -X POST {robot}/api/action -d '{&quot;action&quot;:&quot;wave_hand&quot;}'"></textarea>
       <div class="row" style="margin-top:var(--sp-3)">
         <button class="pri" id="btnAddTrg">＋ Добавить</button>
@@ -1110,11 +1104,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </label>
       <div class="grid cols-3" style="margin-top:var(--sp-3)">
         <div>
-          <label class="f">Тишина до нового чата, сек</label>
+          <label class="f" for="autoChatSec">Тишина до нового чата, сек</label>
           <input type="number" id="autoChatSec" min="0" step="10" value="0">
         </div>
         <div>
-          <label class="f">Считать «старыми» старше, дней</label>
+          <label class="f" for="oldDays">Считать «старыми» старше, дней</label>
           <input type="number" id="oldDays" min="0.1" step="0.5" value="1">
         </div>
         <div style="display:flex;align-items:flex-end">
@@ -1191,11 +1185,11 @@ const FEATURES = [
   ['confirm_before_answer','Подтверждение вопроса','Спрашивать перед отправкой в ИИ'],
   ['barge_in','Barge-in','Прерывать озвучку, если заговорили'],
   ['tts','Озвучка (TTS)','Произносить ответы голосом'],
-  ['rephrase_answers','Пересказ через LLM','Живой текст вместо ссылок'],
+  ['use_answer_cache','Использовать кэш','Использовать сохранённые ответы и готовую озвучку повторяющихся фраз'],
   ['stream_tts','Потоковая озвучка','Говорить с первого предложения, пока модель ещё пишет'],
   ['triggers_enabled','Триггеры','Выполнять «слово → команда»'],
 ];
-let features = {}, charts = {};
+let features = {};
 // Флаги, которые пользователь только что переключил вручную. Пока сервер не
 // подтвердит новое значение, мы не перетираем галочку из опроса /api/state —
 // иначе чекбокс «мигает» и кажется, что настройка не применяется.
@@ -1238,11 +1232,16 @@ function syncFeatures(f){
 function fitCanvas(cv){
   const r = cv.getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
-  cv.width = Math.max(1, r.width * dpr);
-  cv.height = Math.max(1, (cv.getAttribute('height')|0) * dpr);
+  // Не умножаем высоту уже масштабированного буфера при каждом опросе.
+  const h = Number(cv.dataset.logicalHeight || cv.getAttribute('height'));
+  cv.dataset.logicalHeight = String(h);
+  cv.style.height = h+'px';
+  const pw = Math.max(1, Math.round(r.width*dpr)), ph = Math.max(1, Math.round(h*dpr));
+  if(cv.width!==pw) cv.width = pw;
+  if(cv.height!==ph) cv.height = ph;
   const c = cv.getContext('2d');
   c.setTransform(dpr,0,0,dpr,0,0);
-  return {c, w: r.width, h: cv.getAttribute('height')|0};
+  return {c, w: r.width, h};
 }
 function grid(c, w, h, color){
   c.strokeStyle = color || 'rgba(35,45,61,.75)'; c.lineWidth = 1;
@@ -1329,7 +1328,11 @@ async function tick(){
     const d = $('dot');
     d.className = 'dot ' + (running ? 'on' : (hasErr ? 'err' : ''));
 
-    $('heroIco').textContent = running ? '🎙' : (hasErr ? '⚠' : '⏹');
+    const statusGlyph = running ? 'mic' : (hasErr ? 'error' : 'stop');
+    if($('heroIco').dataset.symbol !== statusGlyph){
+      $('heroIco').dataset.symbol = statusGlyph;
+      $('heroIco').innerHTML = {mic:'<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/></svg>', error:'<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3 2 21h20ZM12 9v5m0 3v.2"/></svg>', stop:'<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 5h14v14H5Z"/></svg>'}[statusGlyph];
+    }
     $('heroState').textContent = running ? 'Валера слушает' : (hasErr ? 'Ошибка запуска' : 'Ассистент остановлен');
     $('heroSub').textContent = running
         ? (s.status || 'Говорите — я слушаю')
@@ -1472,7 +1475,7 @@ async function loadModels(){
   $('selModel').innerHTML = list.map(m =>
     `<option value="${m.name}" ${m.name===d.current?'selected':''}>${escapeHtml(m.name)} — ${m.size_gb} ГБ</option>`).join('')
     || `<option value="${d.current}">${escapeHtml(d.current)} (список недоступен)</option>`;
-  if(!list.some(m=>m.name===d.current)){
+  if(list.length && !list.some(m=>m.name===d.current)){
     $('selModel').insertAdjacentHTML('afterbegin',
       `<option value="${d.current}" selected>${escapeHtml(d.current)} (текущая)</option>`);
   }
@@ -1682,7 +1685,7 @@ buildFeatureToggles();
 loadDevices(); loadTriggers(); loadTts();
 const od = $('oldDays'); od.addEventListener('change', loadChats);
 tick(); setInterval(tick, 1000);
-window.addEventListener('resize', ()=>{ /* перерисуется на следующем кадре */ });
+
 </script>
 </body>
 </html>

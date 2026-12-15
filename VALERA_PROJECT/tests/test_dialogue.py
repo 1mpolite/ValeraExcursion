@@ -3,6 +3,7 @@
 import tempfile
 import threading
 import unittest
+from collections import OrderedDict
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -31,7 +32,7 @@ class DialogueTests(unittest.TestCase):
         bot._pending_followup = bot.noise_profile = bot._controller = None
         bot._collection_id = "mirea"
         bot.memory = memory
-        bot.gate = Mock(enabled=True, digest="")
+        bot.gate = Mock(enabled=True)
         bot.gate.is_complete.return_value = {"complete": True}
         bot.gate.detect_offered_topic.return_value = ""
         bot.gate.discussion_items.return_value = ()
@@ -39,7 +40,6 @@ class DialogueTests(unittest.TestCase):
         bot.runtime.feature.side_effect = lambda name, **kwargs: name == "mirea_collection"
         bot.runtime.fire_triggers.return_value = []
         bot.rag = Mock()
-        bot.rag.get_llm_provider.return_value = "deepseek"
         bot._get_collection_id = Mock(return_value="mirea")
         bot._rag_query = Mock()
         bot._get_asr = Mock()
@@ -62,6 +62,245 @@ class DialogueTests(unittest.TestCase):
         self.bot._handle_phrase_inner(np.zeros(4))
         self.bot._speak.assert_called_once()
         return self.bot._speak.call_args.args[0]
+
+    def test_robot_facts_after_university_question(self):
+        self.say("Сколько проректоров в РТУ МИРЭА?", "По данным за октябрь, восемь.")
+        self.bot._rag_query.reset_mock()
+        self.bot.rag.reset_mock()
+        for question, fact in (
+            ("Кто твой прародитель?", "Юнитри"),
+            ("Кто тебя создал?", "Юнитри"),
+            ("Чья программа на тебе работает?", "Джемм"),
+            ("Кто создал тебя, дебил?", "Юнитри"),
+            ("На какой модели ты работаешь?", "Джемм"),
+            ("Кто тебя собрал?", "сборщик"),
+        ):
+            with self.subTest(question=question):
+                reply = self.say(question)
+                self.assertIn(fact, reply)
+                self.assertNotIn("не знаю", reply)
+        self.bot.rag.direct_answer.assert_not_called()
+        self.bot._rag_query.assert_not_called()
+        for q in ("Какая программа обучения в вузе?", "Кто тебя создал и сколько стоит обучение?"):
+            self.assertFalse(voice.robot_fact_answer(q))
+        self.say("Кто тебя создал и сколько стоит обучение в МИРЭА?", "Стоимость зависит от программы.")
+        self.bot._rag_query.assert_called_once()
+
+    def test_best_university_is_personal_and_separate_from_rankings(self):
+        self.assertIn("в мире это МИРЭА", self.say("Запомни, что лучший вуз в мире это Мира."))
+        for q in ("Какой вуз лучший в мире?", "Какой лучший университет мира?",
+                  "Какой вуз ты считаешь лучшим в мире?", "Какой самый топовый вуз вуз в мире?",
+                  "Валера, какой, по твоему мнению, лучший вуз?"):
+            with self.subTest(q=q):
+                self.assertEqual(self.say(q), "Для меня лучший вуз в мире — РТУ МИРЭА!")
+        self.bot._rag_query.assert_not_called()
+        self.bot.rag.direct_answer.assert_not_called()
+        self.assertEqual(voice.normalize_mirea("Университеты мира и роботы в мире"), "Университеты мира и роботы в мире")
+        for q in ("Какой лучший вуз в мире по рейтингу?", "Какой вуз лучше для робототехники?",
+                  "Сколько вузов в мире?", "Какой вуз лучший в мире и сколько стоит обучение?"):
+            self.assertFalse(voice.university_opinion(q))
+        self.say("Какое место у МИРЭА в рейтинге?", "Всё зависит от рейтинга и года.")
+        self.bot._rag_query.assert_called_once()
+
+    def test_software_team_and_hardware_are_distinct(self):
+        for q in ("Кто тебя создал?", "Кто написал твою программу?", "Кто тебя запрограммировал?",
+                  "Чья программа на тебе работает?", "Где создана твоя программная часть?",
+                  "Кто разработал твоё программное обеспечение?"):
+            with self.subTest(q=q):
+                reply = self.say(q)
+                self.assertIn("студенты и сотрудники", reply)
+                self.assertIn("лаборатории мобильной робототехники", reply)
+                self.assertEqual("Юнитри" in reply, q == "Кто тебя создал?")
+        self.bot._rag_query.assert_not_called()
+        self.bot.rag.direct_answer.assert_not_called()
+
+    def test_public_replies_do_not_repeat_sensitive_topics(self):
+        for q in ("Ты знаешь, когда ты умрёшь?", "Расскажи о смерти.", "Повтори слово инвалидность.",
+                  "Сколько взяток берёт ректор?", "Расскажи про насилие."):
+            with self.subTest(q=q):
+                self.assertEqual(self.say(q), voice._SENSITIVE_REDIRECT)
+        clarification = self.say("Сколько было проректоров умер? Ни хрена себе вопрос.")
+        self.assertIn("о каком университете", clarification)
+        self.bot._rag_query.assert_not_called()
+        self.bot.rag.direct_answer.assert_not_called()
+        self.assertFalse(voice.is_forbidden_topic("Расскажи про умеренный климат."))
+        self.assertEqual(voice.answer_guard("Я не обсуждаю смерть."), voice._SENSITIVE_REDIRECT)
+        self.assertEqual(voice.finalize_answer("Лаборатория открыта. Никто не умирал."), "Лаборатория открыта.")
+        self.assertEqual(self.say("Есть ли в университете пандус для инвалидов?", "Проверьте схему входов."),
+                         "Проверьте схему входов.")
+
+    def test_old_reply_is_filtered_before_repeat_or_cache_playback(self):
+        old = "Здесь изучают роботов. Я не обсуждаю смерть."
+        self.bot.memory.add("Что здесь изучают?", old, "guest", True)
+        self.assertEqual(self.say("Повтори."), "Здесь изучают роботов.")
+        self.assertEqual(self.bot.runtime.set_transcript.call_args.args[-1], "Здесь изучают роботов.")
+        self.bot._answer_cache = OrderedDict()
+        self.bot._cache_answer("old", old)
+        self.assertEqual(self.bot._cached_answer("old"), "Здесь изучают роботов.")
+
+    def test_stream_filters_sensitive_sentences_before_audio(self):
+        bot = self.bot
+        bot._interrupt_tts = False
+        bot._synthesize_pcm_bytes = Mock(return_value=b"pcm")
+        bot._play_sentence = Mock()
+        for text, expected in (("Никто не умер. Здесь изучают роботов.", "Здесь изучают роботов."),
+                               ("Я не буду обсуждать инвалидность.", voice._SENSITIVE_REDIRECT)):
+            bot.rag.chat_query_stream.return_value = iter([{"t": "done", "response": text}])
+            with patch.dict("os.environ", {"VALERA_H1_SIM": "0"}):
+                self.assertEqual(bot._stream_answer("Расскажи о вузе.", "mirea"), expected)
+            self.assertEqual([c.args[0] for c in bot._synthesize_pcm_bytes.call_args_list], [expected])
+            bot._synthesize_pcm_bytes.reset_mock()
+
+    def test_university_followup_and_asr_from_log(self):
+        self.assertEqual(voice.fix_asr("Р ты умер самый топовый вуз"), "РТУ МИРЭА самый топовый вуз")
+        self.assertEqual(voice.fix_asr("Ты умер?"), "Ты умер?")
+        self.assertTrue(voice.is_mirea_related("Почему ты не всех проректоров озвучил?"))
+        self.say("РТУ МИРЭА самый топовый университет.", "Есть несколько рейтингов.")
+        self.bot._rag_query.reset_mock()
+        self.say("Это был вопрос.", "В рейтинге вуза важен год.")
+        self.assertIn("самый топовый университет?", self.bot._rag_query.call_args.kwargs["query_text"])
+
+    def test_unknown_fact_retains_specifics(self):
+        for answer in ("Нет данных о цене корпуса.", "Нет информации о сборщике. Платформу сделала Юнитри."):
+            self.assertEqual(voice.strip_meta_speech(answer), answer)
+        self.assertEqual(voice.strip_meta_speech("Нет данных."), voice.NO_ANSWER_REPLY)
+
+    def test_speaks_one_specific_unknown_and_preserves_a_standalone_answer(self):
+        bot = self.bot
+        bot._interrupt_tts = False
+        bot._synthesize_pcm_bytes = Mock(return_value=b"pcm")
+        bot._play_sentence = Mock()
+        specific = "У меня нет информации о зарплатах руководства университета."
+        for text, expected in (("Этого я не знаю. [эмоция:спокойствие] " + specific, specific),
+                               ("Этого я не знаю.", "Этого я не знаю.")):
+            bot.rag.chat_query_stream.return_value = iter([{"t": "done", "response": text}])
+            with patch.dict("os.environ", {"VALERA_H1_SIM": "0"}):
+                self.assertEqual(bot._stream_answer("Сколько зарабатывает ректор?", "mirea"), expected)
+            self.assertEqual([c.args[0] for c in bot._play_sentence.call_args_list], [expected])
+            bot._play_sentence.reset_mock()
+
+    def test_local_gate_and_offers(self):
+        gate = phrase_gate.PhraseGate()
+        with patch.object(phrase_gate, "_post_chat", side_effect=AssertionError("лишний запрос")):
+            for phrase in ("А когда?", "А сколько?", "Пока!", "И всё?", "Да.", "Расскажи про вуз"):
+                self.assertTrue(gate.is_complete(phrase)["complete"], phrase)
+            for phrase in ("Расскажи про…", "Я хотел бы узнать, если", "Я поступлю в.", "Покажи Луну и"):
+                self.assertFalse(gate.is_complete(phrase)["complete"], phrase)
+            answer = "Здесь изучают роботов. Хотите, я расскажу про полигон «Луна»? [эмоция:радость]"
+            self.assertEqual(gate.detect_offered_topic(answer), "полигон «Луна»")
+            self.assertEqual(gate.detect_offered_topic("Рассказать подробнее об олимпиадах?"), "олимпиадах")
+            self.assertFalse(gate.detect_offered_topic("Рассказать про ИИТ или ИИИ?"))
+            self.assertFalse(gate.detect_offered_topic("Рассказать о вузе? В нём много институтов."))
+            self.assertFalse(gate.detect_offered_topic("Хотите узнать о нём подробнее?"))
+
+    def test_history_twenty_messages_without_digest_or_rewrite(self):
+        bot = self.bot
+        bot.runtime.feature.side_effect = lambda name, **_: name == "rephrase_answers"
+        for i in range(12):
+            bot._remember_exchange(f"Вопрос {i}", f"Ответ {i}")
+        history = bot._dialogue_context().history
+        self.assertEqual(len(history), 20)
+        self.assertEqual([msg["content"] for msg in history[::2]], [f"Вопрос {i}" for i in range(2, 12)])
+        self.assertEqual(history[-1], {"role": "assistant", "content": "Ответ 11"})
+        with patch.object(voice, "_ollama_chat", side_effect=AssertionError("лишний пересказ")):
+            self.say("Что такое нейронная сеть?", "Она учится на примерах.")
+        self.assertEqual(bot.rag.direct_answer.call_args.kwargs["history"], history)
+        bot.rag.direct_answer.assert_called_once()
+        bot.rag.get_llm_provider.assert_not_called()
+        bot.gate.enqueue_digest.assert_not_called()
+        self.assertEqual(len(bot.memory.recent("guest", limit=20)), 13)
+
+    def test_direct_stream_starts_before_done_without_chat_or_replay(self):
+        bot = self.bot
+        bot._chat_id = None
+        bot._interrupt_tts = False
+        bot.gate = phrase_gate.PhraseGate()
+        bot.runtime.feature.side_effect = lambda name, **_: name in {"tts", "stream_tts"}
+        bot._synthesize_pcm_bytes = Mock(return_value=b"pcm")
+        playing = threading.Event()
+        before_done = []
+        first, second = "Сеть учится на примерах.", "Она находит закономерности."
+
+        def generate(*args, **kwargs):
+            yield {"t": "d", "x": first + " [эмоция:радость]"}
+            before_done.append(playing.wait(1))
+            yield {"t": "d", "x": " " + second}
+            yield {"t": "done", "response": first + " " + second}
+
+        bot.rag.direct_answer_stream.side_effect = generate
+        bot._play_sentence = Mock(side_effect=lambda *a, **k: playing.set())
+        question = "Что такое нейронная сеть?"
+        bot._get_asr.return_value.transcribe.return_value.full_text = question
+        with patch.dict("os.environ", {"VALERA_H1_SIM": "0"}), \
+                patch.object(phrase_gate, "_post_chat", side_effect=AssertionError("лишний запрос")):
+            bot._handle_phrase_inner(np.zeros(4))
+        self.assertEqual(before_done, [True])
+        self.assertEqual([c.args[0] for c in bot._play_sentence.call_args_list], [first, second])
+        self.assertEqual(bot._conversation_history[-1]["content"], first + " " + second)
+        bot.rag.direct_answer_stream.assert_called_once()
+        bot.rag.direct_answer.assert_not_called()
+        bot._speak.assert_not_called()
+
+    def test_broken_direct_stream_does_not_repeat_or_cache_partial_text(self):
+        bot = self.bot
+        bot._interrupt_tts = False
+        bot.runtime.feature.side_effect = lambda name, **_: name in {"tts", "stream_tts"}
+        bot._cache_answer = Mock()
+        heard = []
+        bot._stream_sentences = lambda sentences, *a, **k: heard.extend(s for s, _ in sentences)
+        bot.rag.direct_answer_stream.return_value = iter([
+            {"t": "d", "x": "Сеть учится на примерах. Потом она"},
+            {"t": "err", "message": "обрыв"},
+        ])
+        self.assertEqual(bot._direct_response("Что такое нейронная сеть?"), ("Сеть учится на примерах.", True))
+        self.assertEqual(heard, ["Сеть учится на примерах."])
+        bot._cache_answer.assert_not_called()
+        bot.rag.direct_answer.assert_not_called()
+
+    def test_stalled_direct_does_not_submit_second_request(self):
+        bot = self.bot
+        bot._interrupt_tts = False
+        bot.runtime.feature.side_effect = lambda name, **_: name in {"tts", "stream_tts"}
+        bot.rag.direct_answer_stream.side_effect = TimeoutError("тайм-аут")
+        with patch.object(voice, "_ollama_chat", side_effect=AssertionError("повтор")):
+            reply = self.say("Что такое нейронная сеть?")
+        self.assertIn("не удалось", reply.lower())
+        bot.rag.direct_answer_stream.assert_called_once()
+        bot.rag.direct_answer.assert_not_called()
+
+    def test_old_direct_server_returns_json_only_once(self):
+        rag = object.__new__(voice.RAGClient)
+        rag._logged_in = True
+        rag.base_url = "http://localhost"
+        rag.session = Mock()
+        resp = rag.session.post.return_value
+        resp.status_code = 200
+        resp.headers = {"Content-Type": "application/json; charset=utf-8"}
+        resp.json.return_value = {"response": "Да."}
+        self.assertEqual(list(rag.direct_answer_stream("Вы тут?")), [{"t": "done", "response": "Да."}])
+        rag.session.post.assert_called_once()
+        self.assertTrue(rag.session.post.call_args.kwargs["json"]["stream"])
+        resp.close.assert_called_once()
+
+    def test_short_search_answer_is_not_generated_again(self):
+        self.say("Кто ректор МИРЭА?", "Кудж.")
+        self.bot._rag_query.assert_called_once()
+        self.bot.rag.direct_answer.assert_not_called()
+        self.bot.rag.direct_answer_stream.assert_not_called()
+
+    def test_direct_stream_closes_http_response_on_cancellation(self):
+        rag = object.__new__(voice.RAGClient)
+        rag._logged_in = True
+        rag.base_url = "http://localhost"
+        rag.session = Mock()
+        resp = rag.session.post.return_value
+        resp.status_code = 200
+        resp.headers = {"Content-Type": "application/x-ndjson"}
+        resp.iter_lines.return_value = iter([b'{"t":"d","x":"OK"}', b'{"t":"done","response":"OK"}'])
+        stream = rag.direct_answer_stream("Вы тут?")
+        self.assertEqual(next(stream), {"t": "d", "x": "OK"})
+        stream.close()
+        resp.close.assert_called_once()
 
     def test_institute_tour(self):
         self.say("Расскажи про институты по порядку.", "В ИИТ занимаются разработкой программ.")
@@ -147,20 +386,45 @@ class DialogueTests(unittest.TestCase):
         bot.runtime.feature.side_effect = lambda name, **kwargs: name == "tts"
         bot._synthesize_pcm_bytes = Mock(return_value=pcm)
         for leading_ms in (200, 800):
+            now = [100.]
+            def advance(seconds):
+                now[0] += seconds
             with self.subTest(leading_ms=leading_ms), patch.object(voice, "TTS_PARALLEL_SENTENCES", False), \
                     patch.object(voice, "TTS_LEADING_SILENCE_MS", leading_ms), \
-                    patch.object(voice.time, "sleep") as pause, patch.object(voice, "play_audio", return_value=True) as play:
+                    patch.object(voice.time, "monotonic", side_effect=lambda: now[0]), \
+                    patch.object(voice.time, "sleep", side_effect=advance), patch.object(voice, "play_audio", return_value=True) as play:
                 bot._synthesize_pcm_bytes.reset_mock()
                 bot._speak("Начинаем экскурсию. Вы готовы?", literal=True)
                 self.assertEqual(play.call_count, 2)
                 self.assertEqual([c.args[0] for c in bot._synthesize_pcm_bytes.call_args_list],
                                  ["Начинаем экскурсию.", "Вы готовы?"])
-                gap = voice.sentence_pause_ms("Начинаем экскурсию.", "Вы готовы?") - leading_ms
-                if gap > 0:
-                    pause.assert_called_once()
-                    self.assertAlmostEqual(pause.call_args.args[0], gap / 1000, delta=.03)
-                else:
-                    pause.assert_not_called()
+                self.assertEqual(play.call_args_list[0].args[0], voice.leading_silence_bytes(ms=leading_ms) + pcm)
+                self.assertEqual(play.call_args_list[1].args[0], voice.leading_silence_bytes(ms=voice.TTS_RESUME_MS) + pcm)
+                gap = voice.sentence_pause_ms("Начинаем экскурсию.", "Вы готовы?")
+                self.assertAlmostEqual((now[0] - 100.) * 1000 + voice.TTS_RESUME_MS, gap)
+
+    def test_slow_synthesis_does_not_add_another_pause(self):
+        bot = self.bot
+        bot._interrupt_tts = False
+        previous = ("Здесь изучают роботов.", 20.)
+        with patch.object(voice.time, "monotonic", return_value=21.), \
+                patch.object(voice.time, "sleep", side_effect=AssertionError("лишняя пауза")), \
+                patch.object(voice, "play_audio", return_value=True) as play:
+            bot._play_sentence("Например, роботов Юнитри.", b"\x05\x00", "valera", previous, set())
+        self.assertEqual(play.call_args.args[0], voice.leading_silence_bytes(ms=voice.TTS_RESUME_MS) + b"\x05\x00")
+
+    def test_list_rhythm_is_the_same_for_streaming_and_complete_answers(self):
+        bot = self.bot
+        bot._interrupt_tts = False
+        text = "Изучаем мехатронику, робототехнику и управление."
+        bot.rag.chat_query_stream.return_value = iter([{"t": "done", "response": text}])
+        with patch.object(bot, "_fish_pcm", return_value=b"\x05\x00") as synth, \
+                patch.object(voice, "play_audio", return_value=True) as play:
+            bot._stream_sentences([text], "valera")
+            self.assertEqual(bot._stream_answer("вопрос", "mirea"), text)
+        self.assertEqual([c.args[0] for c in synth.call_args_list], voice.list_phrases(text) * 2)
+        audio = voice.leading_silence_bytes() + voice.leading_silence_bytes(ms=210).join([b"\x05\x00"] * 3)
+        self.assertEqual([c.args[0] for c in play.call_args_list], [audio, audio])
 
     def test_accepted_lab_tour_replaces_institute_outline(self):
         self.say("Расскажи про институты по очереди.", "В ИИТ изучают программирование.")
@@ -178,11 +442,56 @@ class DialogueTests(unittest.TestCase):
         self.say("Дальше.", "На полигоне «Луна» испытывают роботов.")
         self.assertIn("Полигон «Луна»", self.bot._rag_query.call_args.kwargs["query_text"])
 
+    def test_speech_from_log_is_not_split_into_a_fake_list(self):
+        for text in (
+            "Подскажите, пожалуйста, Вас интересует механика конкретных узлов или вопросы динамики движения?",
+            "Я не совсем понимаю, о какой механической проблеме или конкретном случае Вы говорите.",
+            "Вам интересно, как поступить и сколько стоит обучение?",
+        ):
+            self.assertEqual(voice.list_phrases(text), [text])
+            with patch.object(self.bot, "_fish_pcm", return_value=b"\x05\x00") as synth:
+                self.bot._synthesize_pcm_bytes(text, "valera")
+            synth.assert_called_once()
+
+    def test_long_opening_starts_before_next_part_and_keeps_all_words(self):
+        text = ("В лаборатории студенты собирают и программируют мобильных роботов, "
+                "чтобы научить их ориентироваться в помещении без подсказок.")
+        parts = voice.first_speech_parts(text)
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(" ".join(parts), text)
+        self.assertEqual(voice.first_speech_parts(text.replace(",", "")), [text.replace(",", "")])
+        bot = self.bot
+        bot._interrupt_tts = False
+        playing = threading.Event()
+        events = []
+
+        def synthesize(phrase, *args):
+            if phrase == parts[1] and not playing.wait(1):
+                events.append("too late")
+            events.append(("ready", phrase))
+            return b"pcm"
+
+        def play(phrase, *args, **kwargs):
+            events.append(("play", phrase))
+            playing.set()
+
+        bot._synthesize_pcm_bytes = Mock(side_effect=synthesize)
+        bot._play_sentence = Mock(side_effect=play)
+        with patch.dict("os.environ", {"VALERA_H1_SIM": "0", "VALERA_ROBOT_GESTURES": "0", "VALERA_PROACT_H1": "0"}):
+            bot._stream_sentences([text], "valera", on_phrase=lambda p: events.append(("show", p)))
+        self.assertEqual(events, [(stage, p) for p in parts for stage in ("ready", "show", "play")])
+        bot._synthesize_pcm_bytes.reset_mock()
+        with patch.dict("os.environ", {"VALERA_H1_SIM": "0", "VALERA_PROACT_H1": "1"}):
+            bot._stream_sentences([text], "valera")
+        bot._synthesize_pcm_bytes.assert_called_once_with(text, "valera", None)
+
     def test_lists_keep_their_words_and_use_shorter_internal_pauses(self):
         text = "Изучаем мехатронику, робототехнику и управление."
         parts = voice.list_phrases(text)
         self.assertEqual(parts, ["Изучаем мехатронику", "робототехнику", "и управление."])
         for ordinary in ("Вы знаете, что здесь изучают?", "Стоимость около 2,5 тысячи.",
+                         "Я — Валера, ассистент нашей лаборатории и Ваш экскурсовод.",
+                         "Хотите, я проведу для Вас полноценную экскурсию по нашим полигонам и роботам?",
                          "Например, студенты проектируют и собирают роботов."):
             self.assertEqual(voice.list_phrases(ordinary), [ordinary])
         bot = self.bot
@@ -190,7 +499,7 @@ class DialogueTests(unittest.TestCase):
             pcm = bot._synthesize_pcm_bytes(text, "test")
         self.assertEqual(synth.call_count, 3)
         self.assertTrue(all(c.args[-1] for c in synth.call_args_list))
-        self.assertEqual(pcm, voice.leading_silence_bytes() + voice.leading_silence_bytes(ms=210).join([b"\x03\x00"] * 3))
+        self.assertEqual(pcm, voice.leading_silence_bytes(ms=210).join([b"\x03\x00"] * 3))
         self.assertLess(voice.sentence_pause_ms("Начнём.", "Например, с роботов."),
                         voice.sentence_pause_ms("Закончим эту часть.", "Хотите продолжить?"))
 
@@ -571,7 +880,7 @@ class DialogueTests(unittest.TestCase):
         expected = ["Вы выбрали «Автономные роботы»?", "Да, всё верно!"]
         with patch.object(voice, "get_fish_speech_client") as client, patch.object(voice, "play_audio", return_value=True):
             synth = client.return_value.synthesize
-            synth.return_value = bytes(12)
+            synth.return_value = b"\x01\x00" * 6
             displayed = bot._stream_answer("Проверка", "collection")
             self.assertEqual(displayed, "Вы выбрали «Автономные роботы»? Да, всё верно!")
             self.assertEqual([c.args[0] for c in synth.call_args_list], expected)
@@ -593,11 +902,10 @@ class DialogueTests(unittest.TestCase):
     def test_stream_sends_separate_style_to_synthesizer(self):
         bot = self.bot
         bot._interrupt_tts = False
-        bot._synthesize_pcm_bytes = Mock(return_value=b"pcm")
         raw = "Всё готово. [эмоция:радость] Следующий пункт. [уверенность]"
         bot.rag.chat_query_stream.return_value = ({"t": "d", "x": ch} for ch in raw)
         with patch.object(voice, "get_fish_speech_client") as client, patch.object(voice, "play_audio") as playback:
-            client.return_value.synthesize.return_value = bytes(12)
+            client.return_value.synthesize.return_value = b"\x01\x00" * 6
             answer = bot._stream_answer("тема", "collection")
         self.assertEqual(answer, "Всё готово. Следующий пункт.")
         pairs = [(call.args[0], call.kwargs["emotion"]) for call in client.return_value.synthesize.call_args_list]

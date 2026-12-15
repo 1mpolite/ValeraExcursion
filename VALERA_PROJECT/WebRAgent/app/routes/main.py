@@ -1,13 +1,15 @@
+import json
+import logging
 import os
 import mimetypes
-from flask import Blueprint, render_template, request, jsonify, send_file, abort, url_for, Response, redirect
+from flask import Blueprint, render_template, request, jsonify, send_file, abort, url_for, Response, redirect, stream_with_context
 from flask_login import login_required, current_user
 from app.models.collection import Collection
 from app.models.document import Document
 from app.services.rag_service import RAGService
 from app.services.agent_search_service import AgentSearchService
 from app.services.mindmap_service import MindmapService
-from app.utils import parse_conversation_context
+from app.utils import parse_conversation_context, recent_messages
 
 main_bp = Blueprint('main', __name__)
 
@@ -182,17 +184,7 @@ def direct_answer():
     # Необязательный КОНТЕКСТ РАЗГОВОРА — предыдущие реплики гостя и робота.
     # Без него модель не понимает уточнений («а сколько?», «а где?») и
     # отвечает «не разобрал». Голосовой ассистент передаёт последние обмены.
-    history = payload.get("history") or []
-    if not isinstance(history, list):
-        history = []
-    clean_history = []
-    for msg in history[-8:]:
-        if not isinstance(msg, dict):
-            continue
-        role = msg.get("role")
-        content = (msg.get("content") or "").strip()
-        if role in ("user", "assistant") and content:
-            clean_history.append({"role": role, "content": content[:400]})
+    clean_history = recent_messages(payload.get("history"))
 
     # Подсказка для ПОВТОРНОЙ попытки: модель сказала «не разобрал» на
     # понятную фразу, и мы просим ответить по существу.
@@ -204,22 +196,36 @@ def direct_answer():
     try:
         llm = LLMFactory.create_llm_service()
         user_content = f"{question}\n\n{hint}" if hint else question
+        persona = PromptTemplateService.get_system_message("persona")
+        messages = [
+            {"role": "system", "content": persona},
+            *clean_history,
+            {"role": "user", "content": user_content},
+        ]
+        if payload.get("stream") is True:
+            def generate():
+                parts = []
+                try:
+                    for piece in llm.stream_chat_response(messages, max_tokens=max_tokens):
+                        if piece:
+                            parts.append(piece)
+                            yield json.dumps({"t": "d", "x": piece}, ensure_ascii=False) + "\n"
+                    answer = "".join(parts).strip()
+                    if not answer:
+                        raise ValueError("Модель вернула пустой ответ")
+                    yield json.dumps({"t": "done", "response": answer}, ensure_ascii=False) + "\n"
+                except Exception:
+                    logging.getLogger(__name__).exception("Ошибка потока /direct")
+                    yield json.dumps({"t": "err", "message": "Прямой ответ прервался"}, ensure_ascii=False) + "\n"
+
+            return Response(stream_with_context(generate()), mimetype="application/x-ndjson",
+                            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
         if clean_history:
-            messages = [{
-                "role": "system",
-                "content": PromptTemplateService.get_system_message("persona"),
-            }]
-            messages.extend(clean_history)
-            messages.append({"role": "user", "content": user_content})
             answer = llm._generate_chat_completion(messages, max_tokens)
         else:
-            answer = llm._generate_completion(
-                PromptTemplateService.get_system_message("persona"),
-                user_content,
-                max_tokens,
-            )
+            answer = llm._generate_completion(persona, user_content, max_tokens)
     except Exception as exc:  # noqa: BLE001
-        import logging
         logging.getLogger(__name__).error("Ошибка прямого ответа: %s", exc)
         return jsonify({"error": str(exc)}), 500
 

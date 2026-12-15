@@ -5,6 +5,7 @@ from datetime import datetime
 import requests
 from app.services.llm_service import LLMService
 from app.services.model_service import ModelService
+from app.utils import HISTORY_MESSAGES
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +43,7 @@ class OllamaService(LLMService):
             self.model = self.config["active"]["models"]["ollama_llm"]
         else:
             # Fallback to a default model
-            self.model = 'llama2'
+            self.model = os.getenv('VALERA_OLLAMA_MODEL', 'true_valera:latest')
 
     @staticmethod
     def _now_context() -> str:
@@ -201,26 +202,22 @@ class OllamaService(LLMService):
             stream=True, timeout=120,
         ) as resp:
             resp.raise_for_status()
-            for line in resp.iter_lines(decode_unicode=True):
+            for line in resp.iter_lines(chunk_size=1):
                 if not line:
                     continue
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
+                obj = json.loads(line)
+                if obj.get("error"):
+                    raise RuntimeError(obj["error"])
                 piece = (obj.get("message") or {}).get("content") or ""
                 if piece:
                     yield piece
                 if obj.get("done"):
-                    break
+                    return
+            raise RuntimeError("Поток Ollama оборвался без завершающего сообщения")
 
     def _stream_chat_completion(self, messages, max_tokens):
         """Потоковая версия _generate_chat_completion (тот же промпт, stream=True)."""
-        self._want_stream = True
-        try:
-            yield from self._generate_chat_completion(messages, max_tokens)
-        finally:
-            self._want_stream = False
+        yield from self._generate_chat_completion(messages, max_tokens, stream=True)
 
     def _generate_completion(self, system_message, user_message, max_tokens):
         """
@@ -244,7 +241,7 @@ class OllamaService(LLMService):
             max_tokens,
         )
 
-    def _generate_chat_completion(self, messages, max_tokens):
+    def _generate_chat_completion(self, messages, max_tokens, *, stream=False):
         """
         Generate a chat completion using Ollama API
         
@@ -284,7 +281,6 @@ class OllamaService(LLMService):
         non_system = [m for m in messages if m['role'] != 'system']
         
         # Keep at most the last N messages as "recent context" (excluding current question)
-        RECENT_LIMIT = 8
         history = non_system[:-1] if len(non_system) > 1 else []
         last = non_system[-1] if non_system else None
         
@@ -292,9 +288,9 @@ class OllamaService(LLMService):
         conversation_prompt = ""
         
         # Older messages (background only)
-        if len(history) > RECENT_LIMIT:
+        if len(history) > HISTORY_MESSAGES:
             conversation_prompt += "[Earlier conversation omitted — only the recent messages matter]\n\n"
-            history = history[-RECENT_LIMIT:]
+            history = history[-HISTORY_MESSAGES:]
         
         if history:
             conversation_prompt += "[Conversation history (background):]\n"
@@ -318,5 +314,5 @@ class OllamaService(LLMService):
                 {"role": "user", "content": conversation_prompt},
             ],
             max_tokens,
-            stream=getattr(self, "_want_stream", False),
+            stream=stream,
         )

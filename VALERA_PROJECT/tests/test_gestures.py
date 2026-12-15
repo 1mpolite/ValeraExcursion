@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import Mock, call, patch
@@ -10,6 +11,60 @@ import voice_assistant as voice
 
 
 class GestureTests(unittest.TestCase):
+    def test_simulation_prepares_one_phrase_ahead_and_cancels_pending_on_interrupt(self):
+        for interrupt in (False, True):
+            bot = object.__new__(voice.VoiceAssistant)
+            bot._interrupt_tts = False
+            synthesized = threading.Event()
+            second_ready = threading.Event()
+            third_ready = threading.Event()
+            prepared, played, calls, overlap = [], [], [], []
+
+            def synth(text, *args):
+                if text == "Второе.":
+                    synthesized.set()
+                return text.encode()
+
+            def request(url, **kwargs):
+                path = url.removeprefix("http://127.0.0.1:32569/")
+                calls.append(path)
+                if path == "prepare":
+                    prepared.append(kwargs["data"])
+                    if len(prepared) == 2:
+                        second_ready.set()
+                    if len(prepared) == 3:
+                        third_ready.set()
+                return Mock(text=str(len(prepared)))
+
+            def clocked(data, rate, device, report, cancelled):
+                played.append(data)
+                if len(played) == 1:
+                    overlap.append(synthesized.wait(1))
+                report(time.monotonic())
+                if len(played) == 1:
+                    overlap.append(second_ready.wait(1))
+                    bot._interrupt_tts = interrupt
+                elif len(played) == 2:
+                    overlap.append(third_ready.wait(1))
+                return not cancelled()
+
+            bot._synthesize_pcm_bytes = synth
+            with self.subTest(interrupt=interrupt), patch.dict(os.environ, VALERA_H1_SIM="1"), \
+                    patch.object(voice.requests, "Session") as sessions, \
+                    patch.object(voice, "resolve_output_device", return_value="default"), \
+                    patch("h1_gestures.sim_audio.play_clocked_pcm", side_effect=clocked), \
+                    patch.object(voice, "play_audio") as replay:
+                sessions.return_value.__enter__.return_value.post.side_effect = request
+                bot._stream_sentences(["Первое.", "Второе.", "Третье."], "valera")
+                self.assertEqual(overlap, [True] * (2 if interrupt else 3))
+                self.assertEqual(calls[:3], ["prepare", "sync/1", "prepare"])
+                self.assertEqual(played, prepared[:1] if interrupt else prepared)
+                if interrupt:
+                    self.assertEqual(calls[3:], ["cancel/1", "cancel/2"])
+                else:
+                    self.assertEqual(calls[3:], ["finish/1", "sync/2", "prepare", "finish/2", "sync/3", "finish/3"])
+                replay.assert_not_called()
+
     def test_aplay_fallback_keeps_the_prepared_motion(self):
         from h1_gestures.sim_audio import PlaybackError
         with patch.dict(os.environ, VALERA_H1_SIM="1"), patch.object(voice.requests, "Session") as sessions, \
@@ -162,7 +217,8 @@ class GestureTests(unittest.TestCase):
                 patch.object(voice, "play_audio", side_effect=lambda pcm, **kw: events.append(pcm) or True):
             for phrase in ("Конечно.", "Полигон «Луна» справа.", "Полигон «Луна» справа.", "Полигон «Город» прямо."):
                 bot._play_sentence(phrase, b"pcm", "test", None, sent, polygon_show=targets)
-        self.assertEqual(events, [b"pcm", -30, b"pcm", b"pcm", 0, b"pcm"])
+        first = voice.leading_silence_bytes() + b"pcm"
+        self.assertEqual(events, [first, -30, first, first, 0, first])
 
     def test_point_protocol_locally(self):
         # A local child plays the robot side of the handshake; no network or motors.

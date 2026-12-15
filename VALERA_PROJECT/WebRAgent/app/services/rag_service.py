@@ -24,6 +24,8 @@ class RAGService:
         started = monotonic()
         logger.info("Поиск по коллекции %s начат", collection_id)
         question = original_query or query
+        if re.fullmatch(r"(?i)(?:нет[,\s]+)?это (?:был )?вопрос[.!?…]*", question):
+            question = query
         program_question = query if asks_programs(query) else question
         options = dict(program_question=program_question, history=history) if asks_programs(program_question) else {}
         result = self.document_service.search_documents(
@@ -37,14 +39,60 @@ class RAGService:
                 return not college.search(heading) or higher_ed.search(heading)
 
             rows = [row for row in rows if matches_level(row)]
+        # Для единого справочника добавляем сводку из текущего DOCX. В индексе
+        # таблица ректората разбита на строки, а старые сведения о голосе устарели.
+        if rows:
+            rows = self._with_handbook_notes(rows, question, limit)
         logger.info("Поиск по коллекции занял %.2f с, найдено фрагментов: %d",
                     monotonic() - started, min(limit, len(rows)))
         return rows[:limit]
 
     @staticmethod
+    def _with_handbook_notes(rows, question, limit):
+        # Поиск может поставить FAQ выше строк основного документа.
+        source = next((r for r in rows if r.get("document_title") == "rtu_mirea_kb_full.docx"), None)
+        if not source:
+            return rows
+        # Обычный поиск продолжает работать и на сервере без локального справочника.
+        from zipfile import BadZipFile
+        from xml.etree.ElementTree import ParseError
+        try:
+            try:
+                from kb_docx import question_notes
+            except ModuleNotFoundError:
+                from WebRAgent.kb_docx import question_notes
+            notes = question_notes(question)
+        except (ImportError, OSError, BadZipFile, ParseError, KeyError) as exc:
+            logger.warning("Справочник недоступен, использую индекс: %s", exc)
+            return rows
+        if not notes:
+            return rows
+        # Убираем устаревшие сведения о Валере, сохраняя остальные части фрагмента.
+        original = []
+        for row in rows:
+            text = row.get("content") or ""
+            text = re.sub(r"Чего Валера не знает \[не найдено\]:[^\n]*?дату её создания\.", "", text)
+            text = re.sub(r"Программное обеспечение Валеры \(по устройству проекта\):.*?(?=\[общая справка\]|\n|$)",
+                          "", text)
+            # После переиндексации в одном фрагменте с новой справкой могут
+            # лежать другие полезные сведения, например должность проректора.
+            for note in notes:
+                text = text.replace(note, "")
+            if text.strip():
+                original.append({**row, "content": text.strip()})
+        # Сводка из того же документа, но не с конкретной страницы поисковой выдачи.
+        summary = {k: source[k] for k in ("document_id", "document_title") if k in source}
+        # format_context сортирует повторно. При равных весах порядок сохраняется.
+        summary["score"] = max((row.get("score") or 0) for row in rows)
+        summary["content"] = "\n".join(notes)
+        return [summary, *original][:limit]
+
+    @staticmethod
     def _current_question(query, original_query):
         question = original_query or query
         message = question if question == query else f"{question}\nУточнённый смысл текущего вопроса: {query}"
+        if re.fullmatch(r"(?i)(?:нет[,\s]+)?это (?:был )?вопрос[.!?…]*", question):
+            message = f"Ответь на вопрос гостя: {query}"
         if asks_programs(query) or asks_programs(question):
             message += ("\nНазови направление и один-два его профиля из таблицы приёма. Различай направление и профиль. "
                         "Если гость спросил про платное обучение, "

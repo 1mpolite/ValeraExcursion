@@ -72,10 +72,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "tts": True,
         # Выполнять триггеры «слово → curl»
         "triggers_enabled": True,
-        # Пересказывать сырой ответ поиска через LLM перед озвучкой
-        "rephrase_answers": True,
         # Потоковая озвучка: говорить с первого предложения, пока модель ещё пишет ответ.
         "stream_tts": True,
+        "use_answer_cache": True,
         # Автоматически начинать НОВЫЙ чат после длительной тишины
         # (порог — rag.auto_new_chat_after_silence_sec). Чистит контекст
         # между подходами разных гостей.
@@ -458,6 +457,7 @@ class RuntimeState:
             except Exception as exc:  # noqa: BLE001
                 log.warning("Не удалось прочитать %s: %s", self.path, exc)
         merged = _deep_merge(DEFAULT_CONFIG, data)
+        merged["features"].pop("rephrase_answers", None)  # старые настройки пульта
         # В старых конфигурациях штатный взмах запускался ещё на речи гостя.
         merged["triggers"] = [
             trigger for trigger in merged["triggers"]

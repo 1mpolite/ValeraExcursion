@@ -33,6 +33,16 @@ def _read_institute_list(match: re.Match) -> str:
     return (prep + " " if prep else "") + names
 
 
+_INTRODUCTORY = re.compile(
+    r"да|нет|например|здравствуйте|конечно|пожалуйста|хотите|знаете|смотрите|"
+    r"подскажите|скажите|уточните|возможно|к сожалению|вероятно", re.I,
+)
+_CLAUSE_START = re.compile(
+    r"(?:я|мы|вы|что|кто|почему|зачем|чтобы|где|когда|если|котор\w*|потому|но|"
+    r"поскольку|(?:о\s+)?как\w*|а|и|или)\b", re.I,
+)
+
+
 def list_phrases(text: str) -> list[str]:
     """Выделяет перечисление до удаления запятых и сохраняет союз последнего пункта."""
     text = _INSTITUTE_LIST.sub(_read_institute_list, text)
@@ -48,9 +58,10 @@ def list_phrases(text: str) -> list[str]:
     if len(parts) < 2:
         return [text]
     # Не режем обращение, вводное слово или зависимое предложение на куски.
-    if (re.fullmatch(r"(?:да|нет|например|здравствуйте|конечно|пожалуйста)", parts[0], re.I)
-            or any(re.match(r"(?:что|чтобы|где|когда|если|котор\w*|потому|но|поскольку)\b", p, re.I)
-                   for p in parts[1:])):
+    if any(_INTRODUCTORY.fullmatch(p) for p in parts) or any(_CLAUSE_START.match(p) for p in parts[1:]):
+        return [text]
+    if (re.match(r"(?:я|мы|вы|у меня|у нас)\b", parts[0], re.I)
+            and not re.search(r"\b(?:изучаем|предлагаем|покажем|есть|доступны)\b", parts[0], re.I)):
         return [text]
     last = parts[-1]
     ending = [last]
@@ -61,6 +72,23 @@ def list_phrases(text: str) -> list[str]:
     if len(parts) == 2 and len(ending) == 1 and not re.match(r"(?:затем|далее|после этого)\b", parts[1], re.I):
         return [text]
     return parts[:-1] + ending
+
+
+def first_speech_parts(text: str) -> list[str]:
+    """Две сопоставимые по длине части для раннего старта длинного предложения."""
+    words = text.split()
+    if len(words) < 14 or len(list_phrases(text)) > 1:
+        return [text]
+    # Синтез второй части должен укладываться во время звучания первой.
+    # Не разрываем заголовки в кавычках, числа и отдельные пункты списка.
+    for match in re.finditer(r'«[^»]*»|"[^"]*"|\([^)]*\)|[,;:]\s+', text):
+        if match[0][0] not in ",;:":
+            continue
+        left, right = text[:match.end()].rstrip(), text[match.end():]
+        n = len(left.split())
+        if len(words) // 2 <= n <= len(words) * 0.65 and len(right.split()) >= 5:
+            return [left, right]
+    return [text]
 
 
 def words_only(text: str) -> str:

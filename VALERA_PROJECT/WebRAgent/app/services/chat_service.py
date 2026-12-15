@@ -4,11 +4,16 @@ import uuid
 from datetime import datetime
 from pymongo import MongoClient
 from bson.objectid import ObjectId
-from app.services.prompt_template_service import PromptTemplateService
+from app.utils import HISTORY_MESSAGES, recent_messages
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+def default_chat_title(timestamp):
+    return f"Chat {timestamp:%Y-%m-%d %H:%M}"
+
 
 class ChatService:
     """
@@ -53,7 +58,7 @@ class ChatService:
         
         chat = {
             'chat_id': chat_id,
-            'title': title or f"Chat {timestamp.strftime('%Y-%m-%d %H:%M')}",
+            'title': title or default_chat_title(timestamp),
             'user_id': user_id,
             'created_at': timestamp,
             'updated_at': timestamp,
@@ -253,7 +258,7 @@ class ChatService:
             logger.error(f"Failed to get messages for chat {chat_id}: {str(e)}")
             return []
     
-    def get_chat_context(self, chat_id, message_limit=10):
+    def get_chat_context(self, chat_id, message_limit=HISTORY_MESSAGES):
         """
         Get chat context for a follow-up query
         
@@ -266,16 +271,8 @@ class ChatService:
         """
         messages = self.get_chat_messages(chat_id, limit=message_limit)
         
-        # Format messages for LLM context
-        formatted_context = []
-        for message in messages:
-            formatted_context.append({
-                'role': message['role'],
-                'content': message['content']
-            })
-            
-        return formatted_context
-    
+        return recent_messages(messages)
+
     def update_chat_title(self, chat_id, new_title):
         """
         Update a chat's title
@@ -333,51 +330,3 @@ class ChatService:
         except Exception as e:
             logger.error(f"Failed to delete chat {chat_id}: {str(e)}")
             return False
-            
-    def generate_chat_title(self, chat_id, llm_service):
-        """
-        Generate a title for a chat using LLM based on the first message
-        
-        Args:
-            chat_id (str): Chat ID
-            llm_service: LLM service instance
-            
-        Returns:
-            str: Generated title
-        """
-        # Get the first user message
-        messages = self.get_chat_messages(chat_id, limit=2)
-        user_message = None
-        
-        for message in messages:
-            if message['role'] == 'user':
-                user_message = message['content']
-                break
-        
-        if not user_message:
-            return None
-            
-        # Use the template service for title generation
-        prompt = PromptTemplateService.TITLE_GENERATION["chat_title"].format(
-            message=user_message
-        )
-        
-        try:
-            title = llm_service.generate_response(
-                prompt=prompt,
-                context=None,
-                max_tokens=20
-            )
-            
-            # Clean up the title
-            title = title.strip().strip('"\'').strip()
-            
-            # Update the chat with the new title
-            if title:
-                self.update_chat_title(chat_id, title)
-                return title
-                
-            return None
-        except Exception as e:
-            logger.error(f"Failed to generate title for chat {chat_id}: {str(e)}")
-            return None

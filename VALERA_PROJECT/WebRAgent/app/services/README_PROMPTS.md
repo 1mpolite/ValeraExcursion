@@ -46,7 +46,6 @@ The central service that manages all prompt templates and provides methods for r
 - **DECOMPOSITION**: Query breakdown templates
 - **SYNTHESIS**: Answer combination templates
 - **WEB_ANALYSIS**: Web content analysis templates
-- **TITLE_GENERATION**: Chat title generation templates
 - **SPECIALIZED**: Task-specific prompt templates
 
 ### Helper Methods
