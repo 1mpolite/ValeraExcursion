@@ -2,7 +2,7 @@ import logging
 import re
 from time import monotonic
 
-from app.services.admission_examples import asks_programs
+from app.services.admission_examples import asks_programs, tuition_program
 from app.services.llm_service import LLMFactory
 from app.services.document_service import DocumentService
 from app.services.prompt_template_service import PromptTemplateService
@@ -26,8 +26,8 @@ class RAGService:
         question = original_query or query
         if re.fullmatch(r"(?i)(?:нет[,\s]+)?это (?:был )?вопрос[.!?…]*", question):
             question = query
-        program_question = query if asks_programs(query) else question
-        options = dict(program_question=program_question, history=history) if asks_programs(program_question) else {}
+        program_question = next((q for q in (query, question) if tuition_program(q) or asks_programs(q)), "")
+        options = dict(program_question=program_question, history=history) if program_question else {}
         result = self.document_service.search_documents(
             collection_id=collection_id, query=query, limit=limit * 3 if scoped else limit, **options
         )

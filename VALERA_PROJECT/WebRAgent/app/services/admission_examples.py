@@ -18,6 +18,15 @@ def asks_programs(question):
     return bool(_SELECTION.search(question))
 
 
+def tuition_program(question):
+    """Достаёт название программы для проверки цены без подбора других направлений."""
+    if not re.search(r"стоимост|цен[ауые]\b|сколько стоит", question, re.I):
+        return ""
+    match = re.search(r'\b(?:программа:\s*|(?:направлени[иеюя]|профил[ьею])\s+[«"])'
+                      r'([^»".?!\n]{3,110})(?=[»".?!\n]|$)', question, re.I)
+    return match[1].strip().casefold().replace("ё", "е") if match else ""
+
+
 def _terms(text):
     words = {word[:5] for word in re.findall(r"[а-яё]{4,}", text.lower())}
     if re.search(r"\bхим", text, re.I):
@@ -57,8 +66,9 @@ def _docx_candidates(item, level):
 
 
 def examples(items, question, history):
+    exact = tuition_program(question)
     previous = [m["content"] for m in reversed((history or [])[-8:])
-                if m.get("role") == "user" and m.get("content") != question]
+                if not exact and m.get("role") == "user" and m.get("content") != question]
     turns = [question, *previous]
     level = next((m.group().lower() for t in turns if (m := _LEVEL.search(t))), "")
     if level and level not in ("магистратур", "бакалавриат", "специалитет"):
@@ -87,6 +97,9 @@ def examples(items, question, history):
             institute = row.partition("; Код=")[0]
             tokens = _terms(name[1])
             candidates.append((tokens, code[1], name[1], institute, price[1].strip(), results, item))
+    if exact:
+        candidates = [row for row in candidates
+                      if exact in row[2].casefold().replace("ё", "е").split(" — ")]
     if not candidates:
         return []
     institute_pattern = r"\b(?:ИИТ|ИИИ|ИКБ|ИРИП|ИТУ|ИТХТ|ПИШ)\b"

@@ -657,6 +657,9 @@ class RuntimeState:
         строку `curl` в GUI.
         """
         command = self._render_command(trigger, text, raw_text)
+        if os.getenv("VALERA_MODE") == "dev":
+            return {"ok": False, "skipped": True, "reason": "режим dev", "command": command,
+                    "stdout": "", "stderr": "Сетевые триггеры в dev отключены."}
         trigger_id = trigger.get("id", command)
 
         if respect_cooldown:

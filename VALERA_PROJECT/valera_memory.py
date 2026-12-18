@@ -85,6 +85,19 @@ NEWTOPIC_RE = re.compile(
     r"|что\s+такое\b|кто\s+так(?:ой|ая)\b|что\s+за\b|как\s+работает\b)"
 )
 PRONOUN_RE = re.compile(r"(?i)\b(?:это|этот|эта|эти|этого|этом|там|туда|оттуда|он|она|они|его|её|ее|их|тот|то)\b")
+_SWITCH_RE = re.compile(
+    r"^(?:(?:ладно|хорошо|ну|так|окей|давай(?:те)?)[,\s]+)*"
+    r"(?:(?:опустим|пропустим|оставим|закроем|забудем|забудь(?:те)?)\s+"
+    r"(?:пока\s+)?(?:вот\s+)?(?:(?:этот|прошлый|предыдущий)\s+вопрос|"
+    r"(?:эту|прошлую|предыдущую)\s+тему|это)|"
+    r"(?:сменим|смени(?:те)?|поменяем)\s+тему|(?:другой|новый)\s+вопрос)"
+    r"(?:[.,!?:…—\s]+(?:и\s+)?(?:теперь\s+)?|$)", re.I)
+
+
+def new_subject(text: str) -> Optional[str]:
+    """Возвращает только новый запрос, сохраняя исходную реплику для фильтров."""
+    switch = _SWITCH_RE.match(text)
+    return text[switch.end():].strip() if switch else None
 ARCHIVE_RE = re.compile(r"(?i)\b(?:вчера|в\s+прошлый\s+раз|прошл\w+\s+(?:чат\w*|разговор\w*|бесед\w*))\b")
 _FOLLOWUP_PREFIX_RE = re.compile(r"(?i)^[\s,]*(?:(?:а|и|ну)\s+)+")
 _BARE_FOLLOWUP_RE = re.compile(r"(?i)где|куда|когда|как|почему|зачем|кто|какой|какая|какие")
@@ -121,6 +134,44 @@ class FollowUp:
         if self.reply:
             return self.reply
         return "Вы про " + " или ".join(self.choices) + "?" if self.choices else ""
+
+
+_PRICE_CORRECTION = re.compile(
+    r"(?:(?:а|да|нет|ну|прикинь(?:те)?|там|теперь|уже|ведь|же|вроде|наоборот|"
+    r"сейчас|всё|это|ты|вы|за|год|обучение|уч[её]бу|платишь|платите|платят|стоит|"
+    r"цена|стоимость|на самом деле|разве|не|по-моему)[,\s]+)*"
+    r"(?P<number>\d{1,3}(?:\s\d{3})+|\d{1,7}|(?:сто|двести|триста|четыреста|пятьсот|"
+    r"шестьсот|семьсот|восемьсот|девятьсот))"
+    r"(?P<thousands>\s*тыс(?:яч[аи]?)?\.?)?(?P<rubles>\s*(?:₽|руб(?:лей|ля|ль)?\.?))?"
+    r"(?:\s+(?:в год|за год|за обучение|стоит))?[.!?…]*", re.I)
+
+
+def tuition_correction(text: str, recent: dict) -> Optional[FollowUp]:
+    """Число гостя остаётся в исходной реплике, для поиска используем программу."""
+    if not recent.get("mirea") or len(text) > 120:
+        return None
+    # ASR иногда оставляет обрывок между «нет» и повторным «ты платишь».
+    detail = re.sub(r"^нет,\s+[а-яё-]{1,4},\s+ты\s+за\s+ты\s+(?=платишь\b)", "ты ", text, flags=re.I)
+    correction = _PRICE_CORRECTION.fullmatch(" ".join(detail.split()))
+    if not correction:
+        return None
+    number = correction["number"].replace(" ", "")
+    if not (correction["thousands"] or correction["rubles"] or number.isdigit() and int(number) >= 10000):
+        return None  # Баллы, год и количество мест не считаем стоимостью.
+    topic = recent.get("topic") or recent["q"]
+    answer = recent.get("a", "")
+    if not re.search(r"поступ|обучени|направлени|образовани|бакалавр|магистратур|мехатрон|"
+                     r"специальност|проходн\w* балл", topic + " " + answer, re.I):
+        return None
+    if not re.search(r"стоимост|платн|платишь|платите|платят|цен[ауые]\b|руб(?:л|\b)|₽|сколько стоит",
+                     f"{answer} {topic} {detail}", re.I):
+        return None
+    directions = set(re.findall(r'(?i:направлени[иеюя])\s+[«"]([^»"]+)[»"]', answer))
+    if len(directions) == 1 and not named_program(topic):
+        topic = f"{topic.rstrip(' .!?')}. Программа: {directions.pop()}"
+    return FollowUp(f"Стоимость обучения за год в РТУ МИРЭА. {topic.rstrip(' .!?')}. "
+                    "Сверь сумму гостя с данными приёма для этой программы и года. "
+                    "Если она не подтверждена, назови только известную цену и год.", topic, True)
 
 
 def is_offer_confirmation(text: str) -> bool:
@@ -418,12 +469,14 @@ class ConversationMemory:
     def current_discussion(self, chat: str) -> Dict:
         rows = self.recent(chat)
         recent = next((r for r in reversed(rows) if r.get("use_as_topic", True) or r.get("guest_fact")), {})
-        return recent if time.time() - recent.get("ts", 0) <= FOLLOWUP_WINDOW_SEC else {}
+        if time.time() - recent.get("ts", 0) > FOLLOWUP_WINDOW_SEC or new_subject(recent.get("q", "")) == "":
+            return {}
+        return recent
 
-    def discussion_followup(self, text: str, chat: str, extract_items=None, *, mirea=False,
+    def discussion_followup(self, text: str, chat: str, extract_items=None, *, mirea=False, fresh=False,
                             pending: Optional[FollowUp] = None) -> Optional[FollowUp]:
         """Выбирает следующий пункт или уточняет текущий до обычной маршрутизации."""
-        recent = self.current_discussion(chat)
+        recent = {} if fresh else self.current_discussion(chat)
         saved = recent.get("outline")
         outline = Outline(**saved) if saved else None
         previous_topic = recent.get("topic") or recent.get("q", "")
@@ -604,11 +657,12 @@ class ConversationMemory:
             return None
         cutoff = time.time() - FOLLOWUP_WINDOW_SEC
         with self._lock:
-            return next((
+            row = next((
                 row for row in reversed(self.rows)
                 if row.get("chat") == current_chat and row.get("use_as_topic", True)
                 and row["ts"] >= cutoff
             ), None)
+            return row if row and new_subject(row["q"]) != "" else None
 
     def resolve_followup(
         self,
@@ -620,6 +674,10 @@ class ConversationMemory:
         offered_topic: str = "",
     ) -> Optional[FollowUp]:
         """Подбирает поисковый запрос из текущей темы и новой детали."""
+        if not pending and (re.search(r"\d|тыс", text, re.I)):
+            correction = tuition_correction(text, self.current_discussion(current_chat))
+            if correction:
+                return correction
         if accepts_offer(text, offered_topic):
             recent = self.recent(current_chat, limit=1)
             if recent and time.time() - recent[0]["ts"] <= FOLLOWUP_WINDOW_SEC:
@@ -756,8 +814,14 @@ def style_hint(text: str, now: Optional[float] = None) -> str:
     now = now or time.time()
     parts = []
     if GREET_RE.search(text):
-        parts.append(f"Гость поздоровался: ответьте приветствием «{greeting_for_hour(time.localtime(now).tm_hour)}» "
-                     "и коротко предложите помощь.")
+        parts.append("На приветствие скажите «Здравствуйте!» и сразу ответьте на вопрос, если он задан.")
+    if (re.search(r"\b(?:пока|параллельно|одновременно)\b", text, re.I)
+            and re.search(r"\b(?:говори\w*|озвуч\w*|произнос\w*)", text, re.I)
+            and re.search(r"\b(?:генерир\w*|сгенерир\w*|готови\w*|следующ\w+ предложени\w*)", text, re.I)):
+        parts.append("Если речь о Вашей озвучке, поясните одной фразой, что в потоковом режиме "
+                     "следующая фраза может готовиться, пока звучит предыдущая.")
+    elif re.search(r"\b(?:долго (?:отвечаешь|думаешь)|задержк\w* (?:ответа|между фразами))\b", text, re.I):
+        parts.append("Ответьте одной фразой. Не обещайте самостоятельно изменить скорость системы.")
     if THANKS_RE.search(text):
         parts.append("Гость благодарит: ответьте коротко и тепло, например «Пожалуйста, рад помочь».")
     if UPSET_RE.search(text):

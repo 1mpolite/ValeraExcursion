@@ -130,11 +130,25 @@ def _match_case(src: str, dst: str) -> str:
     return dst[:1].upper() + dst[1:] if src[:1].isupper() and dst.islower() else dst
 
 
-def fix_asr(text: str) -> str:
+_UNIVERSITY_WORD = re.compile(
+    r"\b(?:вуз|университет|институт|абитуриент|поступлени|поступить|студент|лаборатори|"
+    r"кафедр|факультет|общежити|стипенди|бакалавриат|магистратур|обучени|учиться|мирэа)\w*\b", re.I)
+_WORLDS = re.compile(r"\b(в|во)\s+мирах(?=\s*(?:$|[?.!,…]))", re.I)
+
+
+def fix_asr(text: str, *, university_context: bool = False) -> str:
     """Применяет ручной словарь, затем осторожную нечёткую коррекцию доменных слов."""
     if not text:
         return text
     out = _MANUAL_RE.sub(lambda m: _match_case(m.group(1), MANUAL[m.group(1).lower()]), text)
+    if "мирах" in out.casefold() and (
+        _UNIVERSITY_WORD.search(out) or university_context and
+        re.fullmatch(r"(?:а\s+)?в\s+мирах[?.!…]*", out.strip(), re.I)
+    ) and not re.search(r"фантаст|вымышл|виртуальн|параллельн|вселенн|игр[ыеа]\b|литератур", out, re.I):
+        out = _WORLDS.sub(lambda m: ("В" if m[1][0].isupper() else "в") + " МИРЭА", out)
+    if re.search(r"\b(?:поступ\w*|проходн\w*|балл\w*)\b", out, re.I):
+        out = re.sub(r"\b(?:в|на)\s+мехатроник[ауе]\s+и\s+робототехник[ауе]\b",
+                     "на направление «Мехатроника и робототехника»", out, flags=re.I)
     # Сбивчивое «Р ты умер» исправляем только при признаках вопроса про вуз.
     if re.search(r"\b(?:вуз\w*|университет\w*|(?:про)?ректор\w*|институт\w*|абитуриент\w*)\b", out, re.I):
         out = re.sub(r"\b(?:артумер|р\s+ты\s+умер|арту\s+мирэа)\b", "РТУ МИРЭА", out, flags=re.I)

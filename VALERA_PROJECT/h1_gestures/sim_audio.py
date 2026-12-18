@@ -68,16 +68,26 @@ def play_clocked_pcm(pcm, rate, device, report_clock, cancelled):
         # S16_LE, RW_INTERLEAVED, моно. Малый буфер ограничивает время отмены.
         check(alsa.snd_pcm_set_params(handle, alsa.snd_pcm_format_value(b"S16_LE"),
                                       RW_INTERLEAVED, 1, rate, 1, 80000))
-        buf = ffi.from_buffer("const char[]", pcm)
+        # Один дескриптор и счётчик сэмплов на всю фразу, включая её продолжение.
+        blocks = iter((pcm,)) if isinstance(pcm, (bytes, bytearray)) else iter(pcm)
         delay = ffi.new("long *")
-        total = len(pcm) // 2
+        offset = total = 0
         next_report = 0.
         recoveries = 0
-        while written < total:
+        while True:
             if cancelled():
                 return False
+            if written == total:
+                block = next(blocks, None)
+                if block is None:
+                    break
+                if not block or len(block) % 2:
+                    raise PlaybackError("Неверный размер блока PCM16", written > 0)
+                buf = ffi.from_buffer("const char[]", block)
+                offset = written
+                total += len(block) // 2
             count = min(total - written, rate // 50)
-            n = alsa.snd_pcm_writei(handle, buf + 2 * written, count)
+            n = alsa.snd_pcm_writei(handle, buf + 2 * (written - offset), count)
             if n == -errno.EINTR:
                 continue
             if n < 0:
@@ -105,6 +115,8 @@ def play_clocked_pcm(pcm, rate, device, report_clock, cancelled):
                     measured = time.monotonic()
                     report_clock(measured - (written - min(written, rate // 25)) / rate)
                     next_report = measured + 0.1
+        if cancelled():
+            return False
         check(alsa.snd_pcm_drain(handle))
         return not cancelled()
     finally:

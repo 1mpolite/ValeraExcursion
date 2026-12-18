@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from fish_speech_service.client import FishSpeechClient, FishSpeechError, SAMPLE_RATE
 from fish_speech_service.pcm_check import check_pcm
+from fish_speech_service.playback import SpeechBuffer
 
 
 def tone_pcm():
@@ -118,3 +119,51 @@ class TestFish(unittest.TestCase):
             chunks = list(client.stream("Здравствуйте."))
         self.assertEqual(b"".join(chunks), sound)
         self.assertTrue(all(len(x) % 2 == 0 for x in chunks))
+
+    def test_progressive_cancel_and_bad_audio_never_cache_partial_data(self):
+        sound = tone_pcm() * 10
+        client = FishSpeechClient()
+        with tempfile.TemporaryDirectory() as folder, patch("fish_speech_service.client.VOICE_DIR", Path(folder)), \
+                patch.object(client._session, "post", side_effect=[
+                    Resp([sound, sound]), Resp([sound, b"x"]), Resp([sound])
+                ]) as post:
+            (Path(folder) / "valera.s2voice").touch()
+            with self.assertRaisesRegex(FishSpeechError, "отменён"):
+                client.synthesize("Текст", on_pcm=lambda data: False, use_cache=True)
+            with self.assertRaisesRegex(FishSpeechError, "PCM16"):
+                client.synthesize("Текст", on_pcm=lambda data: None, use_cache=True)
+            self.assertEqual(client.synthesize("Текст", on_pcm=lambda data: None, use_cache=True), sound)
+            self.assertEqual(client.synthesize("Текст", use_cache=True), sound)
+        self.assertEqual(post.call_count, 3)
+
+    def test_delayed_or_silent_stream_waits_for_complete_sentence(self):
+        ready = []
+        for data, delay in ((tone_pcm() * 9, 6), (bytes(6 * SAMPLE_RATE), 0)):
+            buf = SpeechBuffer(SAMPLE_RATE, ready.append, bytes, lambda: False)
+            buf.started -= delay
+            buf.progress(data)
+            buf.finish(data)
+        self.assertEqual(ready, [])
+
+    def test_decode_failure_switches_to_whole_pcm_before_first_playback(self):
+        client = FishSpeechClient()
+        ready = []
+        sound = tone_pcm() * 9
+        with patch.object(client._session, "post", side_effect=[
+                Resp(status=500, text="Codec decode failed"), Resp([sound])]) as post:
+            self.assertEqual(client.synthesize("Реплика", on_pcm=ready.append), sound)
+        self.assertEqual(ready, [])
+        self.assertEqual(post.call_count, 2)
+
+    def test_signal_is_preserved_with_odd_http_boundaries(self):
+        sound = tone_pcm() * 23
+        ready = []
+        buf = SpeechBuffer(SAMPLE_RATE, ready.append, bytes, lambda: False)
+        for offset in range(0, len(sound), 27371):
+            buf.progress(sound[:offset])
+        buf.finish(sound)
+        self.assertEqual(ready, [buf])
+        self.assertEqual(b"".join(chunk for chunk, _ in buf.chunks()), sound)
+        rest = list(buf.motion_tail())
+        self.assertEqual(buf.windows[0] + b"".join(chunk for chunk, _ in rest), sound)
+        self.assertEqual([last for _, last in rest], [False, False, True])

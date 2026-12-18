@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -11,7 +12,28 @@ import voice_assistant as voice
 
 
 class GestureTests(unittest.TestCase):
-    def test_simulation_prepares_one_phrase_ahead_and_cancels_pending_on_interrupt(self):
+    def test_long_pcm_survives_interrupt_poll_without_losing_bytes(self):
+        # Читатель начинает работать после первого таймаута опроса.
+        original_popen = subprocess.Popen
+        data = bytes(range(256)) * 2048
+        reader = ("import sys,time; time.sleep(.2); "
+                  "assert sys.stdin.buffer.read() == bytes(range(256)) * 2048")
+        def delayed_reader(cmd, **kwargs):
+            return original_popen([sys.executable, "-c", reader], **kwargs)
+
+        with patch.object(voice, "resolve_output_device", return_value="default"), \
+                patch.object(voice.subprocess, "Popen", side_effect=delayed_reader):
+            started = time.monotonic()
+            self.assertTrue(voice.play_audio(data, cancelled=lambda: time.monotonic() - started > 3))
+            self.assertLess(time.monotonic() - started, 2.9)
+
+    def test_both_bridges_prepare_one_ahead_and_cancel_pending_on_interrupt(self):
+        for physical in (False, True):
+            with self.subTest(physical=physical):
+                self._check_prefetch(physical)
+
+    def _check_prefetch(self, physical):
+        endpoint = voice._H1_ENDPOINT if physical else voice._SIM_ENDPOINT
         for interrupt in (False, True):
             bot = object.__new__(voice.VoiceAssistant)
             bot._interrupt_tts = False
@@ -26,7 +48,7 @@ class GestureTests(unittest.TestCase):
                 return text.encode()
 
             def request(url, **kwargs):
-                path = url.removeprefix("http://127.0.0.1:32569/")
+                path = url.removeprefix(endpoint + "/")
                 calls.append(path)
                 if path == "prepare":
                     prepared.append(kwargs["data"])
@@ -49,13 +71,18 @@ class GestureTests(unittest.TestCase):
                 return not cancelled()
 
             bot._synthesize_pcm_bytes = synth
-            with self.subTest(interrupt=interrupt), patch.dict(os.environ, VALERA_H1_SIM="1"), \
+            with self.subTest(interrupt=interrupt), patch.dict(os.environ, VALERA_H1_SIM=str(int(not physical)),
+                                                               VALERA_PROACT_H1=str(int(physical))), \
                     patch.object(voice.requests, "Session") as sessions, \
                     patch.object(voice, "resolve_output_device", return_value="default"), \
                     patch("h1_gestures.sim_audio.play_clocked_pcm", side_effect=clocked), \
                     patch.object(voice, "play_audio") as replay:
                 sessions.return_value.__enter__.return_value.post.side_effect = request
                 bot._stream_sentences(["Первое.", "Второе.", "Третье."], "valera")
+                if physical:
+                    sessions.return_value.headers.__setitem__.assert_called_with("X-Valera-Output", "physical-h1")
+                else:
+                    sessions.return_value.headers.__setitem__.assert_not_called()
                 self.assertEqual(overlap, [True] * (2 if interrupt else 3))
                 self.assertEqual(calls[:3], ["prepare", "sync/1", "prepare"])
                 self.assertEqual(played, prepared[:1] if interrupt else prepared)
@@ -64,6 +91,85 @@ class GestureTests(unittest.TestCase):
                 else:
                     self.assertEqual(calls[3:], ["finish/1", "sync/2", "prepare", "finish/2", "sync/3", "finish/3"])
                 replay.assert_not_called()
+
+    def test_progressive_speech_shares_pcm_and_does_not_restart_the_motion(self):
+        bot = object.__new__(voice.VoiceAssistant)
+        bot._interrupt_tts = False
+        bot._tts_emotion = None
+        raw = b"\x10\x08" * (voice.TTS_SAMPLE_RATE * 6)
+        text = "В лаборатории студенты программируют мобильных роботов."
+        playing = threading.Event()
+        published = threading.Event()
+        calls, audio, motion = [], [], []
+
+        def synthesize(text, **kwargs):
+            kwargs["progress"](raw[:len(raw)//2])
+            if not playing.wait(1):
+                raise TimeoutError("Не начали проигрывать первое окно")
+            kwargs["progress"](raw)
+            return raw
+
+        def request(url, **kwargs):
+            path = url.removeprefix(voice._H1_ENDPOINT + "/")
+            calls.append(path)
+            if "data" in kwargs:
+                motion.append(kwargs["data"])
+                if kwargs["headers"]["X-Valera-More"] == "0":
+                    published.set()
+            return Mock(text="one")
+
+        def clocked(data, rate, device, report, cancelled):
+            report(time.monotonic())
+            playing.set()
+            audio.extend(data)
+            return published.wait(1)
+
+        bot._fish_pcm = synthesize
+        with patch.dict(os.environ, VALERA_PROACT_H1="1", VALERA_H1_SIM="0", VALERA_ROBOT_GESTURES="0"), \
+                patch.object(voice.requests, "Session") as sessions, \
+                patch.object(voice, "resolve_output_device", return_value="default"), \
+                patch("h1_gestures.sim_audio.play_clocked_pcm", side_effect=clocked), \
+                patch.object(voice, "play_audio") as replay:
+            sessions.return_value.__enter__.return_value.post.side_effect = request
+            bot._stream_sentences([text], "valera", progressive=True)
+            replay.assert_not_called()
+        self.assertTrue(published.is_set())
+        self.assertEqual(calls.count("prepare"), 1)
+        self.assertEqual(calls.count("sync/one"), 1)
+        self.assertEqual(calls[-1], "finish/one")
+        self.assertEqual(b"".join(audio), voice.leading_silence_bytes() + voice.sentence_cadence(raw, "."))
+        self.assertEqual(b"".join(motion), b"".join(audio))
+
+    def test_cancel_during_prepare_discards_late_token_without_playback(self):
+        bot = object.__new__(voice.VoiceAssistant)
+        bot._interrupt_tts = False
+        bot._synthesize_pcm_bytes = Mock(return_value=b"pcm")
+        bot._play_sentence = Mock()
+        stop, waiting, release, cancelled = (threading.Event() for _ in range(4))
+
+        def request(url, **kwargs):
+            if url.endswith("/prepare"):
+                waiting.set()
+                release.wait(2)
+            if url.endswith("/cancel/late"):
+                cancelled.set()
+            return Mock(text="late")
+
+        with patch.dict(os.environ, VALERA_PROACT_H1="1", VALERA_H1_SIM="0"), \
+                patch.object(voice.requests, "Session") as sessions:
+            sessions.return_value.__enter__.return_value.post.side_effect = request
+            player = threading.Thread(target=bot._stream_sentences, args=(["Текст."], "valera"),
+                                      kwargs={"stop": stop}, daemon=True)
+            player.start()
+            try:
+                self.assertTrue(waiting.wait(1))
+                stop.set()
+                player.join(0.5)
+                self.assertFalse(player.is_alive())
+            finally:
+                release.set()
+            self.assertTrue(cancelled.wait(1))
+            bot._play_sentence.assert_not_called()
 
     def test_aplay_fallback_keeps_the_prepared_motion(self):
         from h1_gestures.sim_audio import PlaybackError

@@ -73,8 +73,9 @@ class AssistantRunner:
     конструктор для CLI, GUI и веба.
     """
 
-    def __init__(self, runtime):
+    def __init__(self, runtime, *, robot_input=False):
         self.runtime = runtime
+        self.robot_input = robot_input
         self.assistant = None
         self.thread: Optional[threading.Thread] = None
         self.error: Optional[str] = None
@@ -99,6 +100,7 @@ class AssistantRunner:
                 gate_enabled = bool(gate.enabled)
         return {
             "running": self.running,
+            "input": "robot" if self.robot_input else "microphone",
             "error": self.error,
             "uptime_sec": (time.time() - self.started_at) if self.started_at and self.running else 0,
             "chat": self.runtime.get_current_chat(),
@@ -125,7 +127,7 @@ class AssistantRunner:
                 self.runtime.set_status("Загрузка моделей…")
                 self.assistant = build_assistant(
                     stt=stt, new_chat=new_chat, no_clean=no_clean,
-                    runtime=self.runtime,
+                    runtime=self.runtime, robot_input=self.robot_input,
                 )
                 self.started_at = time.time()
                 self.assistant.start()
@@ -575,8 +577,10 @@ def create_app(runtime=None, runner=None):
     @app.get("/api/devices")
     def api_devices():
         """Списки доступных микрофонов, колонок и сетевых интерфейсов."""
+        robot_input = asst_runner.robot_input
         return jsonify({
-            "inputs": list_audio_inputs(),
+            "robot_input": robot_input,
+            "inputs": [] if robot_input else list_audio_inputs(),
             "outputs": list_audio_outputs(),
             "interfaces": list_network_interfaces(),
             "selected": {
@@ -1023,7 +1027,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <h2>Микрофон (ввод)</h2>
         <label class="f" for="selIn">Устройство захвата</label>
         <select id="selIn"></select>
-        <small class="muted">Список из <code>arecord -L</code>. Если микрофон не подключён —
+        <small class="muted" id="micHelp">Список из <code>arecord -L</code>. Если микрофон не подключён —
           выберите устройство после подключения и нажмите «Обновить».</small>
       </div>
       <div class="card">
@@ -1333,7 +1337,8 @@ async function tick(){
       $('heroIco').dataset.symbol = statusGlyph;
       $('heroIco').innerHTML = {mic:'<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/></svg>', error:'<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3 2 21h20ZM12 9v5m0 3v.2"/></svg>', stop:'<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 5h14v14H5Z"/></svg>'}[statusGlyph];
     }
-    $('heroState').textContent = running ? 'Валера слушает' : (hasErr ? 'Ошибка запуска' : 'Ассистент остановлен');
+    const robotInput = s.assistant.input === 'robot';
+    $('heroState').textContent = running ? (robotInput ? 'prod · Ввод с H1' : 'dev · Микрофон ПК') : (hasErr ? 'Ошибка запуска' : 'Ассистент остановлен');
     $('heroSub').textContent = running
         ? (s.status || 'Говорите — я слушаю')
         : (hasErr ? s.assistant.error : 'Нажмите «Запустить», чтобы Валера начал слушать');
@@ -1344,7 +1349,7 @@ async function tick(){
         ? `${Math.floor(up/60)}:${String(Math.floor(up%60)).padStart(2,'0')}`
         : '—';
     const mic = s.metrics.mic_rms;
-    $('heroMic').textContent = mic == null ? '—' : (+mic).toFixed(3);
+    $('heroMic').textContent = robotInput ? 'На H1' : (mic == null ? '—' : (+mic).toFixed(3));
 
     $('btnStart').disabled = running; $('btnStop').disabled = !running;
     $('chatTxt').textContent = 'чат: ' + (s.current_chat.chat_id ? s.current_chat.chat_id.slice(0,8) : '—');
@@ -1405,14 +1410,20 @@ async function loadDevices(){
     if(cur && !list.some(o=>o.name===cur)) sel.insertAdjacentHTML('afterbegin',
       `<option value="${cur}" selected>${cur} (текущее, не найдено в списке)</option>`);
   };
-  fill($('selIn'), d.inputs, d.selected.input_device);
+  $('selIn').disabled = d.robot_input;
+  if(d.robot_input){
+    $('selIn').replaceChildren(new Option('Микрофон на H1'));
+    $('micHelp').textContent = 'Устройство выбирается на роботе через client.py --listen --device.';
+  } else {
+    fill($('selIn'), d.inputs, d.selected.input_device);
+  }
   fill($('selOut'), d.outputs, d.selected.output_device);
   $('selNic').innerHTML = d.interfaces.map(i =>
     `<option value="${i.name}" ${i.name===d.selected.interface?'selected':''}>${escapeHtml(i.description||i.name)}</option>`).join('');
 }
 $('btnSaveDev').onclick = async () => {
   await api('/api/settings', {method:'POST', body: JSON.stringify({
-    'audio.input_device': $('selIn').value,
+    'audio.input_device': $('selIn').disabled ? undefined : $('selIn').value,
     'audio.output_device': $('selOut').value,
     'network.interface': $('selNic').value,
   })});
@@ -2162,6 +2173,8 @@ def main() -> int:
                         help="Модель распознавания речи")
     parser.add_argument("--no-autostart", action="store_true",
                         help="Не запускать ассистента автоматически")
+    parser.add_argument("--robot-input", action="store_true",
+                        help="Текст и команды с H1 вместо локального микрофона")
     parser.add_argument("--proxy", default=None, help="HTTP-прокси для запросов")
     # Толерантность к общим флагам проекта (--barge-in и т.п.)
     args, _unknown = parser.parse_known_args()
@@ -2174,16 +2187,29 @@ def main() -> int:
                               "localhost,127.0.0.1,::1,searxng,qdrant,mongodb,app")
 
     rt = get_runtime()
-    runner = AssistantRunner(rt)
+    runner = AssistantRunner(rt, robot_input=args.robot_input)
     app = create_app(rt, runner)
     app.config["PORT"] = args.port
+    input_server = None
+    if args.robot_input:
+        from werkzeug.serving import make_server
+        from robot_input.client import PORT, read_key
+        from valera_input import create_input_app
+
+        try:
+            input_app = create_input_app(runner, read_key())
+        except (RuntimeError, OSError) as exc:
+            parser.error(str(exc))
+        input_server = make_server("127.0.0.1", PORT, input_app, threaded=True)
+        threading.Thread(target=input_server.serve_forever, daemon=True).start()
+        print(f"  Вход H1 через SSH — 127.0.0.1:{PORT}/v1/input")
 
     print("=" * 64)
     print("  💻  Веб-пульт «Валера»")
     print(f"  Откройте:  http://{'localhost' if args.host in ('127.0.0.1','0.0.0.0') else args.host}:{args.port}")
     if args.host == "0.0.0.0":
         print("  (доступен с других устройств сети — используйте IP этого компьютера)")
-    print(f"  STT: {args.stt}")
+    print("  Распознавание речи на H1" if args.robot_input else f"  STT: {args.stt}")
     print("  Ctrl+C — остановить")
     print("=" * 64)
 
@@ -2198,6 +2224,9 @@ def main() -> int:
         pass
     finally:
         runner.stop()
+        if input_server is not None:
+            input_server.shutdown()
+            input_server.server_close()
         print("\n👋 Сервер остановлен.")
     return 0
 

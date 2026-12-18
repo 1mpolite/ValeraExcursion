@@ -34,8 +34,13 @@ def _read_institute_list(match: re.Match) -> str:
 
 
 _INTRODUCTORY = re.compile(
-    r"да|нет|например|здравствуйте|конечно|пожалуйста|хотите|знаете|смотрите|"
+    r"да|нет|здравствуйте|конечно|пожалуйста|хотите|знаете|смотрите|"
     r"подскажите|скажите|уточните|возможно|к сожалению|вероятно", re.I,
+)
+_PREFACE = re.compile(
+    r"(?:(?:кстати|например|в частности|кроме того|помимо этого|вообще|напротив|"
+    r"таким образом|по сути|как правило)|(?:по мнению|по словам|по данным|помимо|"
+    r"кроме|в отличие от|вместо|благодаря|несмотря на)\s+.+)", re.I,
 )
 _CLAUSE_START = re.compile(
     r"(?:я|мы|вы|что|кто|почему|зачем|чтобы|где|когда|если|котор\w*|потому|но|"
@@ -53,8 +58,13 @@ def list_phrases(text: str) -> list[str]:
         groups = [piece] if index % 2 else re.split(r",\s+(?!\d)", piece)
         parts[-1] += groups[0]
         parts.extend(groups[1:])
-    if len(parts) > 1 and parts[0].casefold() in {"например", "в частности"}:
-        parts[:2] = [", ".join(parts[:2])]
+    # «Кстати, по мнению работодателей, ...» — два вводных оборота.
+    # После них по-прежнему может идти настоящее перечисление.
+    first = 0
+    while first < len(parts) - 1 and _PREFACE.fullmatch(parts[first]):
+        first += 1
+    if first:
+        parts[:first + 1] = [", ".join(parts[:first + 1])]
     if len(parts) < 2:
         return [text]
     # Не режем обращение, вводное слово или зависимое предложение на куски.
@@ -77,16 +87,19 @@ def list_phrases(text: str) -> list[str]:
 def first_speech_parts(text: str) -> list[str]:
     """Две сопоставимые по длине части для раннего старта длинного предложения."""
     words = text.split()
-    if len(words) < 14 or len(list_phrases(text)) > 1:
+    if len(words) < 10 or len(list_phrases(text)) > 1:
         return [text]
     # Синтез второй части должен укладываться во время звучания первой.
     # Не разрываем заголовки в кавычках, числа и отдельные пункты списка.
-    for match in re.finditer(r'«[^»]*»|"[^"]*"|\([^)]*\)|[,;:]\s+', text):
+    for match in re.finditer(r'«[^»]*»|"[^"]*"|“[^”]*”|\([^)]*\)|[,;:]\s+', text):
         if match[0][0] not in ",;:":
             continue
         left, right = text[:match.end()].rstrip(), text[match.end():]
         n = len(left.split())
-        if len(words) // 2 <= n <= len(words) * 0.65 and len(right.split()) >= 5:
+        if (_PREFACE.fullmatch(left[:-1]) or re.search(r"\d\s*[,;:]\s*\d", text[match.start()-1:match.end()+1])
+                or left.count("«") != left.count("»") or left.count('"') % 2):
+            continue
+        if len(words) // 2 <= n <= len(words) * 0.65 and len(right.split()) >= 4:
             return [left, right]
     return [text]
 

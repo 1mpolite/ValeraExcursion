@@ -45,6 +45,16 @@ class AdmissionExamplesTest(unittest.TestCase):
             self.assertIn(part, first)
         self.assertNotIn("2026 — 265", first)
 
+    def test_tuition_recheck_uses_only_the_named_program(self):
+        query = "Стоимость обучения за год. Программа: Мехатроника и робототехника. Сверь сумму гостя."
+        rows = module["examples"](self.items, query, [{"role": "user", "content": "ИИТ, магистратура"}])
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertIn("15.03.06", row["content"])
+            self.assertIn("420 000 рублей в год", row["content"])
+        unknown = query.replace("Мехатроника и робототехника", "Несуществующая программа")
+        self.assertEqual(module["examples"](self.items, unknown, []), [])
+
     def test_development_and_robotics_together(self):
         q = "Есть что-то между бэкендом и робототехникой? Чем занимаются на этом направлении?"
         rows = module["examples"](self.items, q, [])

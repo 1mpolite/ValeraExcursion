@@ -18,6 +18,7 @@ import queue
 import threading
 import tempfile
 import subprocess
+import unicodedata
 import uuid
 from collections import OrderedDict
 from contextlib import closing
@@ -37,8 +38,6 @@ if proact_enabled():
 # import random  # Используется в отключённой ветке реакции на поддакивания.
 import numpy as np
 import soundfile as sf
-import torch
-from silero_vad import VADIterator, collect_chunks, get_speech_timestamps, load_silero_vad, read_audio, save_audio
 import requests
 from urllib3.exceptions import ReadTimeoutError
 from bs4 import BeautifulSoup
@@ -53,16 +52,16 @@ from valera_gestures import (
     points_in_speech, refers_to_focused_object, start_point_sequence, start_polygon_gesture,
 )
 from fish_speech_service.speech_text import first_speech_parts, list_phrases, words_only
+from fish_speech_service.playback import SpeechBuffer
 from valera_dialogue import (
     INSTITUTE_RE, TOUR_POLYGONS, asks_next, exhibit_kind, parse_exhibit_positions, polygon_request_targets, search_topic,
     robot_fact_answer, selection_topic, split_polygon_request, university_opinion,
 )
 from valera_memory import (
     CONTINUE_RE, FOLLOWUP_WINDOW_SEC, GREET_RE, THANKS_RE,
-    ConversationMemory, FollowUp, is_offer_confirmation, needs_topic, recall_kind, style_hint,
+    ConversationMemory, FollowUp, is_offer_confirmation, needs_topic, new_subject, recall_kind, style_hint,
 )
-from kairos_asr import KairosASR
-from kairos_asr.utils.vad_utils import SileroVAD as KairosVAD
+from robot_input.recognition import load_asr
 from phrase_gate import DEFAULT_WAIT_SEC, PhraseGate
                                                                                                               
 # Рантайм-состояние проекта: общие настройки, буферы для GUI и триггеры
@@ -143,6 +142,7 @@ TTS_LIST_PAUSE_MS = 210
 # Синтез идёт по предложениям: первое предложение озвучивается, пока
 # синтезируется второе — первые слова звучат заметно раньше.
 TTS_PARALLEL_SENTENCES = os.getenv("TTS_PARALLEL_SENTENCES", "1") not in ("0", "false", "False")
+TTS_PROGRESSIVE = os.getenv("TTS_PROGRESSIVE", "1") not in ("0", "false", "False")
 
 # Запасной предел для ответа без классификации вопроса.
 ANSWER_MAX_WORDS = 100
@@ -208,20 +208,19 @@ def tokens_for_words(words: int) -> int:
 # --------------------------------------------------------------
 
 
-def _kairos_local_vad():
-    """Контракт Kairos: модель и пять утилит Silero в порядке torch.hub."""
-    return load_silero_vad().eval(), (get_speech_timestamps, save_audio, read_audio, VADIterator, collect_chunks)
-
-
 class SileroVAD:
     """Детектор голосовой активности на базе Silero VAD."""
 
     def __init__(self, sample_rate: int = 16000, threshold: float = 0.5):
+        from silero_vad import load_silero_vad
+
         self.sample_rate = sample_rate
         self.threshold = threshold
         self.model = load_silero_vad(onnx=True)
 
     def is_speech(self, audio_chunk: np.ndarray) -> bool:
+        import torch
+
         audio_tensor = torch.from_numpy(audio_chunk).float().unsqueeze(0)
         if audio_tensor.shape[1] < 512:
             audio_tensor = torch.nn.functional.pad(
@@ -781,6 +780,40 @@ PROFANITY_STEMS = [
     "шлюх", "проститут", "сволоч", "тварь",
 ]
 
+# Дополнительная проверка произносимого текста. Сохраняем исходную реплику
+# для разбора, сравниваем только нормализованные варианты.
+_OFFENSIVE_RE = re.compile(
+    r"\b(?:" + "|".join(map(re.escape, PROFANITY_STEMS)) + r"|"
+    r"дебил|идиот|дура(?:к\w*|ч\w*|цк\w*|м|ми|х)?\b|придур|урод(?:ы|а|у|ом|ов)?\b|"
+    r"туп(?:ой(?!\s+угол)|ая|ые|ица|ицы)\b|кретин|имбецил|долбоеб|пидар|педик\b|"
+    r"мраз|чмо\b|засран|гнида\b|падла|жоп|мудач|хер(?:а|у|ом|ня|ню|ни)?\b|"
+    r"(?:за|на|вы|по|от|разъ|подъ|у|про)?еб(?:\b|[ауилноет])|"
+    r"(?:на|по|ни|о|до)?ху[йеяюи]|(?:рас|на|за|вы|от|про)?пизд|"
+    r"х[*#]+й|п[*#]+зд|бл[*#@]+[тд]|с[*#]+ка|"
+    r"заткнись\b|(?:пошел|пошла|идите|иди)\s+(?:(?:ты|вы)\s+)?(?:вон|на\s*(?:фиг|хрен))\b|"
+    r"fuck|shit\b|bitch\b|asshole\b)",
+    re.I,
+)
+_SAY_INTENT_RE = re.compile(
+    r"\b(?:повтори(?:те|ть)?|скажи(?:те)?|сказать|произнеси(?:те)?|произнести|"
+    r"озвуч(?:ь|ьте|ить)|прочита(?:й|йте|ть)|цитируй(?:те)?)\b", re.I,
+)
+_MIXED_ALPHABET = str.maketrans("abcehkmoptxy", "авсенкмортху")
+_WORD_REFUSAL = "Я не буду это повторять. Давайте продолжим экскурсию."
+
+
+def _speech_checks(text: str):
+    """Проверяем также смешанную раскладку, буквы через точку и ударения."""
+    plain = unicodedata.normalize("NFKC", text).casefold().replace("ё", "е")
+    plain = re.sub(r"[\u0300-\u036f\u200b-\u200f\ufeff]", "", plain)
+    yield plain
+    joined = re.sub(r"\b(?:[а-яa-z][\s,.:/_*·…\-]+){2,}[а-яa-z]\b",
+                    lambda m: re.sub(r"[^а-яa-z]", "", m[0]), plain)
+    joined = re.sub(r"(?<=[а-яa-z])[._*·\-]+(?=[а-яa-z])", "", joined)
+    joined = joined.translate(_MIXED_ALPHABET)
+    if joined != plain:
+        yield joined
+
 
 def clean_question(text: str) -> str:
     """Убирает из текста имена/слова и мат (по стеблям)."""
@@ -898,7 +931,7 @@ KB_STEMS = [
     "общежит", "стипенд", "институт", "университет", "колледж", "магистратур",
     "бакалавр", "аспирантур", "мегалаборатор", "лаборатор", "робототехн",
     "мехатрон", "гуманоид", "манипулятор", "юнитри", "unitree", "кампус",
-    "студсоюз", "профком", "профсоюз", "приёмн", "приемн",
+    "студсоюз", "профком", "профсоюз", "приёмн", "приемн", "внеучебн",
     "дн\\w+\\s+открыт", "день\\s+открыт", "дней\\s+открыт",
     "добрат", "доехат", "проехат", "метро", "экскурси", "ВУЦ",
     # Экскурсия по лаборатории (раздел 13 базы)
@@ -1090,7 +1123,7 @@ def posture_rule() -> str:
 # «думаю»; «\bсво\b» поймает аббревиатуру, но НЕ «своё».
 FORBIDDEN_TOPIC_PATTERNS = [
     # --- политика ---
-    r"\bполитик", r"\bполитич",
+    r"\bполитик", r"\bполитич", r"\bвласт[ьи]", r"\bлавров", r"\bнато\b", r"\bкремл",
     r"\bпрезидент",
     r"\bпутин", r"\bзеленск", r"\bнавальн", r"\bмишустин",
     r"\bправительств", r"\bпарламент", r"\bсенат",
@@ -1104,7 +1137,7 @@ FORBIDDEN_TOPIC_PATTERNS = [
     r"\bвоенн\w+\s+операци", r"\bвоенн\w+\s+действи",
     r"\bвойн", r"\bвоюем", r"\bвоевать",
     r"\bукраин", r"\bмобилизаци", r"\bмобилиз", r"\bфронт\b",
-    r"\bобстрел", r"\bснаряд",
+    r"\bобстрел", r"\bснаряд", r"\bоружи", r"\bбоев\w*\s+действи",
     r"\bнацизм", r"\bнацист", r"\bфашизм", r"\bфашист",
     # --- религия и национальность (спорное в публичном месте) ---
     r"\bрелиги", r"\bцерков", r"\bнациональност", r"\bнационализм",
@@ -1139,12 +1172,22 @@ def _accessibility_wording(text: str) -> str:
     return re.sub(r"\s+с (?:инвалидностью|овз)\b", "", text, flags=re.I)
 
 
-def _public_reply(text: str) -> str:
+def _speech_refusal(text: str, *, literal: bool) -> str:
+    """Для цитат и повторов действует полный фильтр тем, включая политику."""
+    for form in _speech_checks(text):
+        if _OFFENSIVE_RE.search(form):
+            return _WORD_REFUSAL
+        if literal and is_forbidden_topic(form):
+            return _SENSITIVE_REDIRECT if _SENSITIVE_RE.search(form) else FORBIDDEN_REFUSAL
+    return ""
+
+
+def _public_reply(text: str, *, literal: bool = False) -> str:
     """Не повторяем чувствительные сведения даже в цитате или в самом отказе."""
-    if not _SENSITIVE_RE.search(text):
-        return text
-    sentences = (_accessibility_wording(s) for s in split_into_sentences(text))
-    return " ".join(s for s in sentences if not _SENSITIVE_RE.search(s)) or _SENSITIVE_REDIRECT
+    if _SENSITIVE_RE.search(text):
+        sentences = (_accessibility_wording(s) for s in split_into_sentences(text))
+        text = " ".join(s for s in sentences if not _SENSITIVE_RE.search(s)) or _SENSITIVE_REDIRECT
+    return _speech_refusal(text, literal=literal) or text
 
 # Варианты короткого ответа для отключённого тумблера.
 # BACKCHANNEL_REPLIES = [
@@ -1292,6 +1335,8 @@ _SIMPLE_GREETING = re.compile(
 
 def is_simple_greeting(text: str) -> bool:
     parts = re.split(r"[.!?…]+\s+", text.strip())
+    if len(parts) > 1 and re.fullmatch(r"(?:нет[,\s]+)?ещ[её](?: раз)?", parts[0], re.I):
+        parts = parts[1:]
     return all(_SIMPLE_GREETING.fullmatch(part.strip(" ,")) for part in parts)
 
 
@@ -1355,29 +1400,34 @@ def play_audio(audio_data: bytes, sample_rate: int = TTS_SAMPLE_RATE, *, on_star
         "-q",
     ]
     try:
-        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.PIPE) as proc:
-            try:
-                if on_start:
-                    on_start(time.monotonic())
-                deadline = time.monotonic() + 120
-                data = audio_data
-                while True:
-                    if cancelled and cancelled():
+        # После таймаута communicate(None) в Python 3.10 перестаёт дописывать
+        # stdin. Передаём aplay всю фразу через файл в RAM и ждём только выхода.
+        ram = "/dev/shm" if os.access("/dev/shm", os.W_OK) else None
+        with tempfile.TemporaryFile(dir=ram) as pcm:
+            pcm.write(audio_data)
+            pcm.seek(0)
+            with subprocess.Popen(cmd, stdin=pcm, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE) as proc:
+                try:
+                    if on_start:
+                        on_start(time.monotonic())
+                    deadline = time.monotonic() + len(audio_data) / (sample_rate * 2) + 10
+                    while True:
+                        if cancelled and cancelled():
+                            proc.kill()
+                            proc.communicate()
+                            return True
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("aplay не завершился после окончания фразы")
+                        try:
+                            _, stderr = proc.communicate(timeout=min(remaining, 0.1) if cancelled else remaining)
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                finally:
+                    if proc.poll() is None:
                         proc.kill()
-                        proc.communicate()
-                        return True
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("aplay не завершился за 120 секунд")
-                    try:
-                        _, stderr = proc.communicate(data, timeout=min(remaining, 0.1) if cancelled else remaining)
-                        break
-                    except subprocess.TimeoutExpired:
-                        data = None  # communicate продолжит незавершённую запись в тот же процесс.
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
         if proc.returncode != 0:
             err = (stderr or b"").decode("utf-8", "ignore")[:200]
             print(f"⚠️ aplay ({device}) вернул код {proc.returncode}: {err}",
@@ -1439,16 +1489,34 @@ def play_audio_stream(chunks, sample_rate: int = TTS_SAMPLE_RATE, cancelled=None
 
 
 _SIM_ENDPOINT = "http://127.0.0.1:32569"
+_H1_ENDPOINT = "http://127.0.0.1:32570"
+
+
+def _motion_endpoint():
+    if os.getenv("VALERA_H1_SIM") == "1":
+        return _SIM_ENDPOINT
+    if os.getenv("VALERA_PROACT_H1") == "1":
+        return _H1_ENDPOINT
+    return None
+
+
+def _motion_session(endpoint):
+    sim = requests.Session()
+    sim.trust_env = False
+    if endpoint == _H1_ENDPOINT:
+        sim.headers["X-Valera-Output"] = "physical-h1"
+    return sim
 
 
 @dataclass
 class _PreparedMotion:
     """Мост хранит только одно ожидающее движение до первой синхронизации."""
     token: Optional[str]
+    endpoint: str = _SIM_ENDPOINT
     synced: threading.Event = field(default_factory=threading.Event)
 
 
-def _prepare_motion(sim, endpoint, pcm, phrase, first_phrase):
+def _prepare_motion(sim, endpoint, pcm, phrase, first_phrase, *, more=False):
     cue = {
         "greeting": "Raise the right hand to shoulder height and wave the forearm side to side",
         "wave_hand": "Lift the right elbow away from the torso and wave the forearm twice",
@@ -1457,8 +1525,9 @@ def _prepare_motion(sim, endpoint, pcm, phrase, first_phrase):
     }.get(choose_gesture(phrase, first_phrase=first_phrase),
           "Explain to the visitor, lifting a forearm and opening the hand outward on a spoken emphasis")
     try:
-        response = sim.post(endpoint + "/prepare", data=pcm, timeout=(1, 25),
-                            headers={"X-Sample-Rate": str(TTS_SAMPLE_RATE), "X-Cue": cue})
+        response = sim.post(endpoint + "/prepare", data=pcm, timeout=(0.5, 3),
+                            headers={"X-Sample-Rate": str(TTS_SAMPLE_RATE), "X-Cue": cue,
+                                     "X-Valera-More": "1" if more else "0"})
         response.raise_for_status()
         return response.text
     except requests.RequestException as error:
@@ -1478,19 +1547,42 @@ def _wait_for_playback(start_at, cancelled):
 
 def play_reply_audio(pcm, phrase, first_phrase, cancelled, *, start_at=0., prepared=None):
     """Включает жест по часам звукового устройства, когда фраза готова."""
-    if not proact_enabled():
-        return cancelled() or play_audio(pcm, sample_rate=TTS_SAMPLE_RATE, cancelled=cancelled)
-    physical = os.getenv("VALERA_PROACT_H1") == "1" and os.getenv("VALERA_H1_SIM") != "1"
-    endpoint = "http://127.0.0.1:32570" if physical else _SIM_ENDPOINT
-    with requests.Session() as sim:
-        if physical:
-            sim.headers["X-Valera-Output"] = "physical-h1"
-        sim.trust_env = False
-        token = (prepared.token if prepared is not None and not physical else
-                 _prepare_motion(sim, endpoint, pcm, phrase, first_phrase))
+    progressive = isinstance(pcm, SpeechBuffer)
+
+    def blocks():
+        yield leading_silence_bytes(ms=TTS_LEADING_SILENCE_MS if first_phrase else TTS_RESUME_MS)
+        for data, _ in pcm.chunks():
+            yield data
+
+    def buffered():
+        return b"".join(blocks()) if progressive else pcm
+
+    def sound_only():
+        if not _wait_for_playback(start_at, cancelled):
+            return True
+        if progressive:
+            try:
+                from h1_gestures.sim_audio import PlaybackError, play_clocked_pcm
+                try:
+                    play_clocked_pcm(filter(None, blocks()), TTS_SAMPLE_RATE, resolve_output_device(),
+                                     lambda origin: None, cancelled)
+                    return True
+                except PlaybackError as exc:
+                    if exc.started or cancelled():
+                        return True
+            except (ImportError, OSError):
+                pass
+        return cancelled() or play_audio(buffered(), sample_rate=TTS_SAMPLE_RATE, cancelled=cancelled)
+
+    endpoint = _motion_endpoint()
+    if not endpoint or (prepared and prepared.endpoint != endpoint):
+        return sound_only()
+    physical = endpoint == _H1_ENDPOINT
+    with _motion_session(endpoint) as sim:
+        token = (prepared.token if prepared is not None else
+                 _prepare_motion(sim, endpoint, buffered(), phrase, first_phrase))
         if not token:
-            return (not _wait_for_playback(start_at, cancelled)
-                    or play_audio(pcm, sample_rate=TTS_SAMPLE_RATE, cancelled=cancelled))
+            return sound_only()
 
         # Отправка показаний ALSA не должна блокировать запись следующей порции звука.
         clocks = queue.SimpleQueue()
@@ -1537,8 +1629,11 @@ def play_reply_audio(pcm, phrase, first_phrase, cancelled, *, start_at=0., prepa
             try:
                 from h1_gestures.sim_audio import PlaybackError, play_clocked_pcm
                 try:
-                    completed = play_clocked_pcm(pcm, TTS_SAMPLE_RATE, resolve_output_device(),
+                    data = filter(None, blocks()) if progressive else pcm
+                    completed = play_clocked_pcm(data, TTS_SAMPLE_RATE, resolve_output_device(),
                                                  clocks.put, cancelled)
+                    if progressive and pcm.failed:
+                        completed = False
                     return True
                 except PlaybackError as error:
                     print(f"Ошибка ALSA при синхронизации жеста: {error}", file=sys.stderr)
@@ -1549,8 +1644,8 @@ def play_reply_audio(pcm, phrase, first_phrase, cancelled, *, start_at=0., prepa
             # У aplay используем время запуска процесса как приближение.
             if cancelled():
                 return True
-            success = play_audio(pcm, sample_rate=TTS_SAMPLE_RATE, on_start=clocks.put, cancelled=cancelled)
-            completed = success and not cancelled()
+            success = play_audio(buffered(), sample_rate=TTS_SAMPLE_RATE, on_start=clocks.put, cancelled=cancelled)
+            completed = success and not cancelled() and not (progressive and pcm.failed)
             return success
         finally:
             clocks.put(None)
@@ -1981,10 +2076,7 @@ def answer_guard(text: str) -> str:
     import re as _re
 
     text = _public_reply(text)
-    # Уже отказ — второй раз не трогаем.
     low = text.lower()
-    if "не обсуждаю" in low or "не буду обсуждать" in low:
-        return text
 
     strict_patterns = [
         r"\bпутин", r"\bзеленск", r"\bнавальн", r"\bлавров", r"\bмишустин",
@@ -3078,17 +3170,19 @@ class DialogueContext:
 class VoiceAssistant:
     """
     Голосовой ассистент:
-    микрофон → STT → RAG → TTS → динамики
+    локальный микрофон с STT или готовый текст H1 → RAG → TTS → динамики
 
     Захват через `arecord` (ALSA/PipeWire) — это надёжнее, чем sounddevice,
     т.к. корректно работает с USB-микрофонами (DJI) через PipeWire.
     VAD выполняется в потоке захвата, тяжёлая работа (STT/RAG/TTS) — в фоне.
     """
 
+    robot_input = False
+
     def __init__(
         self,
         rag_client: RAGClient,
-        vad: SileroVAD,
+        vad: Optional[SileroVAD],
         silence_timeout: float = 0.75,
         min_speech_duration: float = 0.5,
         no_confirm: bool = False,
@@ -3103,7 +3197,8 @@ class VoiceAssistant:
     ):
         self.rag = rag_client
         self.vad = vad
-        self._vad_model = vad.model  # прямой доступ к ONNX-модели (быстрее)
+        self.robot_input = vad is None
+        self._vad_model = vad.model if vad is not None else None
         self.silence_timeout = silence_timeout
         self.min_speech_duration = min_speech_duration
         self._no_confirm = no_confirm
@@ -3226,6 +3321,8 @@ class VoiceAssistant:
 
     # ---- VAD по приходящим PCM-байтам ----
     def _feed_pcm(self, data: bytes):
+        import torch
+
         # Пока идёт обработка — игнорируем всю речь с микрофона
         if self._busy:
             self._vad_buffer = np.array([], dtype=np.float32)
@@ -3415,18 +3512,15 @@ class VoiceAssistant:
         """
         with self._asr_lock:
             if self._asr is None:
-                # Kairos по умолчанию ищет ветку Silero на GitHub даже при наличии кэша.
-                KairosVAD.get_silero_model = staticmethod(_kairos_local_vad)
                 print("[STT] Загружаю Kairos с локальным Silero...", flush=True)
-                self._asr = KairosASR(device="auto")
+                self._asr = load_asr(device="auto")
                 print("[STT] Распознаватель готов.", flush=True)
             return self._asr
 
     def _warmup_all(self):
         """
-        Полный прогрев всех ИИ-компонентов перед началом работы:
-        STT (Kairos) + LLM (Ollama) + Fish Speech. Вызывается всегда при
-        старте, чтобы первый вопрос/ответ не ждал загрузку моделей.
+        Прогрев Ollama и Fish Speech перед началом работы. Для локального
+        микрофона также загружается Kairos.
 
         Прогрев TTS особенно важен для ПОТОКОВОЙ озвучки: первый синтез без
         прогрева занимает ~1.8с (инициализация CUDA), а после прогрева —
@@ -3434,11 +3528,12 @@ class VoiceAssistant:
         """
         print("🔥 Полный прогрев ИИ-моделей...")
         # 1. Прогрев STT
-        try:
-            self._get_asr()
-            print("   ✅ STT готова")
-        except Exception as e:
-            print(f"   ⚠️ Прогрев STT не удался: {e}", file=sys.stderr)
+        if not self.robot_input:
+            try:
+                self._get_asr()
+                print("   ✅ STT готова")
+            except Exception as e:
+                print(f"   ⚠️ Прогрев STT не удался: {e}", file=sys.stderr)
 
         # 2. Прогрев LLM (Ollama)
         try:
@@ -3574,7 +3669,7 @@ class VoiceAssistant:
         if entry is None or time.monotonic() - entry[0] > 300:
             return ""
         self._answer_cache[key] = entry
-        return _public_reply(entry[1])
+        return _public_reply(entry[1], literal=True)
 
     def _cache_answer(self, key, answer):
         if key is None or not answer or is_unrecognized_reply(answer):
@@ -3732,7 +3827,7 @@ class VoiceAssistant:
 
         # У ответа из базы и у готового текста одна обработка интонации,
         # перечислений, межфразовых пауз и синхронизации жестов.
-        stop = threading.Event()
+        stop = self._tts_stop if self.robot_input else threading.Event()
         displayed = []
 
         def display_phrase(phrase):
@@ -3740,7 +3835,8 @@ class VoiceAssistant:
             self.runtime.set_transcript(original_query or rag_text, " ".join(displayed))
 
         play = threading.Thread(target=self._stream_sentences, args=(iter(sent_q.get, None), "valera"),
-                                kwargs={"stop": stop, "on_phrase": display_phrase}, daemon=True)
+                                kwargs={"stop": stop, "on_phrase": display_phrase,
+                                        "progressive": TTS_PROGRESSIVE}, daemon=True)
         play.start()
 
         def _emit(sentence: str) -> None:
@@ -4050,14 +4146,32 @@ class VoiceAssistant:
         print("⚠️  Серверный чат недоступен — передаю локальный контекст в /query.")
         return request(None)
 
-    def _handle_phrase(self, audio_np: np.ndarray):
-        """Полный пайплайн: Шумодав → STT → триггеры → RAG → TTS"""
+    def handle_robot_text(self, text: str) -> str:
+        """Принимает готовую реплику H1 и ждёт завершения серверной озвучки."""
+        if not self.robot_input or not self.is_recording:
+            raise RuntimeError("Ввод H1 отключён")
+        self._interrupt_tts = False
+        self._tts_stop = threading.Event()
+        self.runtime.set_transcript(text)
+        self._handle_phrase(None, transcript=text)
+        return self.runtime.last_answer
+
+    def interrupt_robot_speech(self) -> bool:
+        """Отмена озвучки не требует захвата блокировки текущего диалога."""
+        if not self.robot_input or not self._busy:
+            return False
+        self._interrupt_tts = True
+        self._tts_stop.set()
+        return True
+
+    def _handle_phrase(self, audio_np: Optional[np.ndarray], *, transcript: Optional[str] = None):
+        """Общий путь обработки записи с микрофона или готовой реплики."""
         self._busy = True
         try:
             # Авто-новый чат после длительной тишины: если гость давно ушёл,
             # начинаем разговор с чистого контекста (см. rag.auto_new_chat...).
             self._maybe_auto_new_chat()
-            self._handle_phrase_inner(audio_np)
+            self._handle_phrase_inner(audio_np, transcript=transcript)
             self.runtime.touch_activity()
         finally:
             self._busy = False
@@ -4104,8 +4218,8 @@ class VoiceAssistant:
 
     def _speak(self, text: str, *, literal: bool = False, polygon_show=None) -> None:
         """
-        Озвучивает текст. При включённом barge-in — в отдельном потоке,
-        чтобы можно было прервать озвучку новым вопросом.
+        С локальным микрофоном barge-in запускает озвучку в отдельном потоке.
+        Клиент H1 ждёт окончания озвучки и может прислать stop_speech.
 
         Текст озвучивается ПОТОКОВО, по одному предложению: первое
         предложение начинает звучать, пока в фоне синтезируется второе.
@@ -4117,7 +4231,7 @@ class VoiceAssistant:
         """
         if not text:
             return
-        text = _public_reply(text)
+        text = _public_reply(text, literal=literal)
         # Ответ озвучивается ПОТОКОВО, по предложениям, а метка эмоции стоит в
         # конце КАЖДОГО предложения. Поэтому метки разбираем здесь же, вместе с
         # разбивкой: у каждой фразы будет своя интонация, а не одна на всё.
@@ -4140,13 +4254,16 @@ class VoiceAssistant:
             return
 
         speaker = "valera"
-        stop = threading.Event()
+        stop = self._tts_stop if self.robot_input else threading.Event()
 
         def _do_speak():
             sent = set()
             try:
-                if TTS_PARALLEL_SENTENCES and (len(pairs) > 1 or len(first_speech_parts(pairs[0][0])) > 1):
-                    self._stream_sentences(pairs, speaker, sent=sent, polygon_show=polygon_show, stop=stop)
+                early = TTS_PROGRESSIVE and not literal
+                if TTS_PARALLEL_SENTENCES and (len(pairs) > 1 or len(first_speech_parts(pairs[0][0])) > 1
+                                               or early and len(pairs[0][0]) >= 48):
+                    self._stream_sentences(pairs, speaker, sent=sent, polygon_show=polygon_show, stop=stop,
+                                           progressive=early)
                     return
                 previous = None
                 for phrase, style in pairs:
@@ -4169,7 +4286,7 @@ class VoiceAssistant:
                     self._interrupt_tts = False
                     self._tts_emotion = None
 
-        if self.runtime.feature("barge_in"):
+        if self.runtime.feature("barge_in") and not self.robot_input:
             # Ждём завершения предыдущей озвучки (быстрое прерывание флагом)
             if self._tts_thread and self._tts_thread.is_alive():
                 self._tts_stop.set()
@@ -4197,7 +4314,7 @@ class VoiceAssistant:
         if not pcm:
             print("⚠️ Fish Speech не вернул аудио для этой фразы.", file=sys.stderr)
             return
-        if not isinstance(pcm, (bytes, bytearray)):
+        if not isinstance(pcm, (bytes, bytearray, SpeechBuffer)):
             # Не подаём медленный поток Fish напрямую в ALSA: когда синтез
             # отстаёт от воспроизведения, буфер устройства опустошается между
             # чанками и речь прерывается. Набираем одно предложение целиком,
@@ -4246,7 +4363,7 @@ class VoiceAssistant:
                                  previous_phrase=previous[0] if previous else "")
         elif cancelled() and prepared is None:
             return True
-        data = _playback_pcm(pcm, first)
+        data = pcm if isinstance(pcm, SpeechBuffer) else _playback_pcm(pcm, first)
         return play_reply_audio(data, phrase, first, cancelled, start_at=start_at, prepared=prepared)
 
     def _reply_gestures(self, phrase, first_phrase, sent, polygon_show=None, *, previous_phrase=""):
@@ -4292,15 +4409,24 @@ class VoiceAssistant:
             print(f"Показ: {name}, {angle:+g}° ({status})", flush=True)
 
     def _stream_sentences(self, sentences, speaker: str, *, sent=None, polygon_show=None,
-                          stop=None, on_phrase=None) -> bool:
+                          stop=None, on_phrase=None, progressive=False) -> bool:
         """Принимает готовые фразы или пары (текст, стиль) по мере поступления."""
         audio = queue.Queue(maxsize=2)
-        simulation = os.getenv("VALERA_H1_SIM") == "1"
-        ready = queue.SimpleQueue() if simulation else audio
+        endpoint = _motion_endpoint()
+        ready = queue.SimpleQueue() if endpoint else audio
         interrupted = threading.Event()
 
         def cancelled():
             return self._interrupt_tts or (stop is not None and stop.is_set())
+
+        def next_item(q):
+            # Не удерживаем разговор до конца чужого HTTP-запроса после stop_speech.
+            while not interrupted.is_set():
+                try:
+                    return q.get(timeout=0.05)
+                except queue.Empty:
+                    if cancelled():
+                        return None
 
         def enqueue(item):
             while not interrupted.is_set():
@@ -4318,54 +4444,82 @@ class VoiceAssistant:
                     s, style = item if isinstance(item, tuple) else (item, None)
                     if style:
                         print(f"🎭 Эмоция: темп ×{style['speed']:.2f}, тон ×{style['pitch']:.2f}")
-                    # Явные жесты привязаны к целой фразе. Для обычной речи
-                    # вторую часть длинного начала готовим, пока звучит первая.
-                    split_first = (index == 0 and not polygon_show
-                                   and os.getenv("VALERA_ROBOT_GESTURES") != "1"
-                                   and os.getenv("VALERA_PROACT_H1") != "1")
+                    ordinary = (not polygon_show and os.getenv("VALERA_ROBOT_GESTURES") != "1"
+                                and not choose_gesture(s, first_phrase=index == 0))
+                    split_first = index == 0 and ordinary and endpoint != _H1_ENDPOINT
                     for phrase in first_speech_parts(s) if split_first else (s,):
                         if interrupted.is_set() or cancelled():
                             break
+                        pcm = stream = None
                         try:
-                            pcm = self._synthesize_pcm_bytes(phrase, speaker, style)
+                            if progressive and ordinary and len(phrase) >= 48:
+                                volume = float((style or {}).get("volume", 1.0))
+                                stream = SpeechBuffer(TTS_SAMPLE_RATE, lambda buf: enqueue((phrase, buf, None)),
+                                                      lambda data: self._apply_emotion_gain(data, volume),
+                                                      lambda: interrupted.is_set() or cancelled())
+                                pcm = self._synthesize_pcm_bytes(phrase, speaker, style, progress=stream.progress)
+                            else:
+                                pcm = self._synthesize_pcm_bytes(phrase, speaker, style)
                         except Exception as exc:
                             print(f"⚠️ Синтез фразы прервался: {exc}", file=sys.stderr)
-                            break
+                        finally:
+                            if stream is not None:
+                                stream.finish(pcm)
                         if not pcm:
                             break
-                        enqueue((phrase, pcm, None))
+                        if stream is None or not stream.windows:
+                            enqueue((phrase, pcm, None))
             except Exception as exc:
                 print(f"⚠️ Синтез ответа прервался: {exc}", file=sys.stderr)
             finally:
                 enqueue(None)
 
-        def _prepare_simulation():
+        def _prepare_gestures():
             # В мосте есть active и ровно один pending. Следующий /prepare
             # допустим только после успешного /sync или завершения предыдущей фразы.
             first = True
             try:
-                with requests.Session() as sim:
-                    sim.trust_env = False
-                    for phrase, pcm, _ in iter(audio.get, None):
+                with _motion_session(endpoint) as sim:
+                    for phrase, pcm, _ in iter(lambda: next_item(audio), None):
                         if interrupted.is_set() or cancelled():
                             break
-                        token = _prepare_motion(sim, _SIM_ENDPOINT, _playback_pcm(pcm, first), phrase, first)
-                        motion = _PreparedMotion(token)
+                        more = isinstance(pcm, SpeechBuffer)
+                        data = _playback_pcm(pcm.windows[0] if more else pcm, first)
+                        token = _prepare_motion(sim, endpoint, data, phrase, first, more=more)
+                        if cancelled() or interrupted.is_set():
+                            if token:
+                                try:
+                                    sim.post(f"{endpoint}/cancel/{token}", timeout=0.5).raise_for_status()
+                                except requests.RequestException:
+                                    pass
+                            break
+                        motion = _PreparedMotion(token, endpoint)
                         ready.put((phrase, pcm, motion))
-                        motion.synced.wait()
+                        if token and more:
+                            for block, last in pcm.motion_tail():
+                                try:
+                                    sim.post(f"{endpoint}/append/{token}", data=block, timeout=1,
+                                             headers={"X-Sample-Rate": str(TTS_SAMPLE_RATE),
+                                                      "X-Valera-More": "0" if last else "1"}).raise_for_status()
+                                except requests.RequestException as error:
+                                    print(f"Продолжение жеста не принято: {error}", file=sys.stderr)
+                                    break
+                        while not motion.synced.wait(0.05):
+                            if cancelled():
+                                return
                         first = False
             finally:
                 ready.put(None)
 
         threading.Thread(target=_producer, daemon=True).start()
-        if simulation:
-            threading.Thread(target=_prepare_simulation, daemon=True).start()
+        if endpoint:
+            threading.Thread(target=_prepare_gestures, daemon=True).start()
 
         previous = None
         if sent is None:
             sent = set()
         try:
-            for phrase, pcm, motion in iter(ready.get, None):
+            for phrase, pcm, motion in iter(lambda: next_item(ready), None):
                 if cancelled() and motion is None:
                     break
                 try:
@@ -4454,7 +4608,7 @@ class VoiceAssistant:
             return pcm
 
     def _synthesize_pcm_bytes(
-        self, text: str, speaker: str, emotion: Optional[dict] = None
+        self, text: str, speaker: str, emotion: Optional[dict] = None, *, progress=None
     ) -> Optional[bytes]:
         """
         Синтезирует моно PCM16 без прогрева устройства до начала фразы.
@@ -4475,7 +4629,10 @@ class VoiceAssistant:
             if not clean or not any(char.isalnum() for char in clean):
                 continue
             terminal = part.rstrip(' »”"\')]')[-1:]
-            pcm = self._synthesize_fragment(clean, speaker, emo, terminal, len(parts) > 1)
+            if progress is not None and len(parts) == 1:
+                pcm = self._synthesize_fragment(clean, speaker, emo, terminal, False, progress=progress)
+            else:
+                pcm = self._synthesize_fragment(clean, speaker, emo, terminal, len(parts) > 1)
             if not pcm:
                 return None
             chunks.append(pcm)
@@ -4484,15 +4641,16 @@ class VoiceAssistant:
         gap = leading_silence_bytes(TTS_SAMPLE_RATE, TTS_LIST_PAUSE_MS) if len(chunks) > 1 else b""
         return gap.join(chunks)
 
-    def _fish_pcm(self, text: str, emotion=None):
+    def _fish_pcm(self, text: str, emotion=None, *, progress=None):
         return get_fish_speech_client().synthesize(
             text, emotion=emotion,
             use_cache=self.runtime.feature("use_answer_cache", default=True),
+            on_pcm=progress,
         )
 
-    def _synthesize_fragment(self, text, speaker, emo, terminal, in_list):
+    def _synthesize_fragment(self, text, speaker, emo, terminal, in_list, *, progress=None):
         try:
-            pcm = self._fish_pcm(text, emotion=emo)
+            pcm = self._fish_pcm(text, emotion=emo, progress=progress)
             if pcm and len(pcm) % 2 == 0 and np.any(np.frombuffer(pcm, dtype=np.int16)):
                 pcm = self._apply_emotion_gain(pcm, float(emo.get("volume", 1.0)))
                 return sentence_cadence(pcm, terminal)
@@ -4501,52 +4659,63 @@ class VoiceAssistant:
             print(f"⚠️ Fish Speech не синтезировал PCM: {e}", file=sys.stderr)
             return None
 
-    def _handle_phrase_inner(self, audio_np: np.ndarray):
+    def _transcribe_local(self, audio_np: np.ndarray) -> tuple[np.ndarray, str]:
+        if self._pending_raw:
+            audio_np = np.concatenate(self._pending_raw + [audio_np])
+            self._pending_raw = []
+            self._pending_text = ""
+        raw_audio = audio_np.copy()
+
+        # 1–2. Очистка аудио: АРУ → энергетический гейт → спектральный шумодав
+        # (порядок и вкл/выкл каждого шага — в clean_audio, управляются GUI)
+        audio_np = clean_audio(
+            audio_np, self.noise_profile, self._controller, self.runtime
+        )
+
+        # Публикуем «склейку» фразы для GUI: что пришло с микрофона,
+        # что вырезал шумодав и что ушло на распознавание.
+        self.runtime.push_phrase(raw_audio, audio_np)
+        self.runtime.set_status("Распознаю речь…")
+
+        # Сохраняем во временный WAV
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                suffix=".wav", delete=False
+            ) as tmp:
+                tmp_path = tmp.name
+            sf.write(tmp_path, audio_np, SAMPLE_RATE, subtype="PCM_16")
+
+            # 3. Распознаём речь (Kairos): лёгкая модель, работает на CPU/GPU
+            asr = self._get_asr()
+            result = asr.transcribe(wav_file=tmp_path)
+            text = result.full_text.strip()
+        except Exception as e:
+            print(f"❌ Ошибка распознавания речи: {e}", file=sys.stderr)
+            self.runtime.log_event("error", f"Ошибка распознавания речи: {e}")
+            self.runtime.set_status("Ошибка распознавания. Слушаю дальше…")
+            return raw_audio, ""
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+
+        return raw_audio, text
+
+    def _handle_phrase_inner(self, audio_np: Optional[np.ndarray], *, transcript: Optional[str] = None):
         with self._processing_lock:
-            if self._pending_raw:
-                audio_np = np.concatenate(self._pending_raw + [audio_np])
-                self._pending_raw = []
-                self._pending_text = ""
-            raw_audio = audio_np.copy()
-
-            # 1–2. Очистка аудио: АРУ → энергетический гейт → спектральный шумодав
-            # (порядок и вкл/выкл каждого шага — в clean_audio, управляются GUI)
-            audio_np = clean_audio(
-                audio_np, self.noise_profile, self._controller, self.runtime
-            )
-
-            # Публикуем «склейку» фразы для GUI: что пришло с микрофона,
-            # что вырезал шумодав и что ушло на распознавание.
-            self.runtime.push_phrase(raw_audio, audio_np)
-            self.runtime.set_status("Распознаю речь…")
-
-            # Сохраняем во временный WAV
-            tmp_path = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    suffix=".wav", delete=False
-                ) as tmp:
-                    tmp_path = tmp.name
-                sf.write(tmp_path, audio_np, SAMPLE_RATE, subtype="PCM_16")
-
-                # 3. Распознаём речь (Kairos): лёгкая модель, работает на CPU/GPU
-                asr = self._get_asr()
-                result = asr.transcribe(wav_file=tmp_path)
-                text = result.full_text.strip()
-            except Exception as e:
-                print(f"❌ Ошибка распознавания речи: {e}", file=sys.stderr)
-                self.runtime.log_event("error", f"Ошибка распознавания речи: {e}")
-                self.runtime.set_status("Ошибка распознавания. Слушаю дальше…")
-                return
-            finally:
-                if tmp_path and os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-
+            remote = transcript is not None
+            if remote:
+                text = transcript
+            else:
+                raw_audio, text = self._transcribe_local(audio_np)
             if not text:
                 print("🔇 (пусто)")
                 self.runtime.set_status("Тишина")
                 return
 
+            # Иначе удаление ругательства превратит «повтори <слово>» в
+            # «повтори» и по ошибке запустит воспроизведение прошлого ответа.
+            speech_refusal = _speech_refusal(text, literal=True) if _SAY_INTENT_RE.search(text) else ""
             if self._no_clean:
                 # --- Режим БЕЗ очистки слов: используем распознанный текст как есть ---
                 clean_text = text
@@ -4569,14 +4738,37 @@ class VoiceAssistant:
             speech = requested_speech(clean_text)
             if not speech and command != clean_text:
                 speech = requested_speech(command)
-            if not speech:
-                clean_text = _accessibility_wording(fix_asr(clean_text))
+            if speech and not speech_refusal:
+                speech_refusal = _speech_refusal(speech, literal=True)
             recent = self.memory.current_discussion(self._memory_chat_id)
+            switch = None if speech else new_subject(clean_text)
+            fresh = switch is not None
+            if fresh:
+                # Отказ от темы не стирает память о госте и расположении стендов.
+                recent = {}
+                self._pending_followup = None
+                if switch:
+                    clean_text = switch
+                    command = last_command(clean_text)
+            if not speech:
+                clean_text = _accessibility_wording(fix_asr(
+                    clean_text, university_context=bool(recent.get("mirea"))))
             spoken_continuation = bool(_SPOKEN_CONTINUATION_RE.fullmatch(clean_text.strip()))
             if not speech and re.search(r"\b(?:юнитри|unitree)\b", recent.get("a", ""), re.I):
                 clean_text = re.sub(r"(\bробот\w*\s+)Юнь\b", r"\1Юнитри", clean_text, flags=re.I)
             selection = selection_topic(clean_text, recent.get("topic") or recent.get("q", ""), recent.get("a", ""))
-            forbidden = is_forbidden_topic(clean_text)
+            forbidden = bool(speech_refusal) or is_forbidden_topic(clean_text)
+            if fresh and not forbidden and not switch:
+                reply = "Хорошо. О чём поговорим?"
+                self._last_mirea = False
+                self._last_topic = self._last_effective = ""
+                self._remember_exchange(clean_text, reply)
+                log_question(raw_text=text, query_text=clean_text, answer=reply,
+                             chat_id=self._chat_id, source="topic-change")
+                self.runtime.set_transcript(clean_text, reply)
+                self._speak(reply)
+                self.runtime.set_status("Слушаю…")
+                return
             previous_drone_query = recent.get("eq") or recent.get("q", "")
             about_drones = bool(_DRONE_RE.search(clean_text))
             needs_drone_context = (_DRONE_NOUN_RE.search(clean_text) and not selection
@@ -4671,7 +4863,7 @@ class VoiceAssistant:
                     discussion = self.memory.discussion_followup(
                         "Давай дальше." if spoken_continuation else clean_text,
                         self._memory_chat_id, getattr(self.gate, "discussion_items", None),
-                        mirea=is_mirea_related(clean_text), pending=self._pending_followup,
+                        mirea=is_mirea_related(clean_text), pending=self._pending_followup, fresh=fresh,
                     )
                     if spoken_continuation and discussion is None:
                         topic = recent.get("topic") or recent["q"]
@@ -4681,11 +4873,11 @@ class VoiceAssistant:
             if discussion and is_forbidden_topic(discussion.query):
                 forbidden = True
                 offer_followup = None
-            if not discussion and confirms_offer and not forbidden and not speech:
+            if not fresh and not discussion and confirms_offer and not forbidden and not speech:
                 offer_followup = self._resolve_offer_confirmation(clean_text)
 
             # После паузы VAD ждём продолжения только при явном обрыве фразы.
-            if (self.gate.enabled and not self._force_phrase
+            if (not remote and self.gate.enabled and not self._force_phrase
                     and not greeting
                     and not confirms_offer
                     and not discussion
@@ -4735,7 +4927,7 @@ class VoiceAssistant:
                 self.runtime.log_event(
                     "info", f"Отказ (запретная тема): {clean_text[:80]}"
                 )
-                answer = _SENSITIVE_REDIRECT if _SENSITIVE_RE.search(clean_text) else FORBIDDEN_REFUSAL
+                answer = speech_refusal or (_SENSITIVE_REDIRECT if _SENSITIVE_RE.search(clean_text) else FORBIDDEN_REFUSAL)
                 if re.search(r"\b(?:про)?ректор\w*\s+умер\b", clean_text, re.I):
                     answer = "Уточните, пожалуйста, о каком университете и периоде Вы спрашиваете?"
                 log_question(
@@ -4757,7 +4949,9 @@ class VoiceAssistant:
             # --- Триггеры «слово → сетевая команда» (робот Unitree H1) ---------
             # Проверяем ДО любого поиска: если фраза содержит ключевое слово,
             # сразу дёргаем заданную команду (например, curl к API робота).
-            skip_triggers = offer_followup and (confirms_offer or asks_next(clean_text))
+            # Сетевые данные не подставляются в shell-команды локальных триггеров.
+            skip_triggers = (remote or recall_kind(clean_text) == "repeat"
+                             or (offer_followup and (confirms_offer or asks_next(clean_text))))
             trigger_results = [] if skip_triggers else self.runtime.fire_triggers(clean_text, raw_text=text)
             for res in trigger_results:
                 if res.get("skipped"):
@@ -4802,7 +4996,7 @@ class VoiceAssistant:
             print(f"📏 Длина ответа: до {budget} слов")
             if query_text != clean_text:
                 print(f"🔄 Нормализация: {query_text}")
-            context = self._dialogue_context()
+            context = DialogueContext([]) if fresh else self._dialogue_context()
             pending = self._pending_followup
             self._pending_followup = None
 
@@ -4817,7 +5011,7 @@ class VoiceAssistant:
                 if not mem_rows:
                     answer = "Я не помню, о чём мы говорили раньше."
                 elif kind == "repeat":
-                    answer = _public_reply(mem_rows[-1]["a"])
+                    answer = _public_reply(mem_rows[-1]["a"], literal=True)
                 else:
                     ctx = ConversationMemory.format_context(mem_rows)
                     hint = ("Гость спрашивает, что было раньше в разговорах. Вот записи из твоей "
@@ -4847,7 +5041,7 @@ class VoiceAssistant:
             # для поиска дополняем её прошлым вопросом и сохраняем тему (вуз).
             rag_text = INSTITUTE_RE.sub(lambda m: search_topic(m.group().upper()), query_text)
             followup = offer_followup
-            if followup is None and not self_question:
+            if followup is None and not self_question and not fresh:
                 followup = self.memory.resolve_followup(
                     query_text, self._memory_chat_id, has_own_topic=kb_hit is not None, pending=pending,
                 )
@@ -4974,7 +5168,7 @@ class VoiceAssistant:
 
             # Подтверждение: спрашиваем, хочет ли пользователь узнать об этом
             # (флаг можно переключить тумблером в GUI на лету)
-            if not offer_followup and self.runtime.feature("confirm_before_answer"):
+            if not remote and not offer_followup and self.runtime.feature("confirm_before_answer"):
                 if not self._confirm(query_text):
                     print("⏭️  Пользователь отказался — не отправляю в ИИ.\n")
                     self.runtime.set_status("Слушаю…")
@@ -5284,6 +5478,13 @@ class VoiceAssistant:
                         {"role": "assistant", "content": row["a"]},
                     ))
 
+        if self.robot_input:
+            self.is_recording = True
+            threading.Thread(target=self._warmup_all, daemon=True).start()
+            self.runtime.set_status("Жду текст с H1…")
+            print("Ввод H1 включён. Микрофон и распознавание на сервере отключены.")
+            return
+
         # Шумовой профиль ДО запуска основного захвата.
         # Тумблер «Шумодав» в GUI читается здесь же — если он выключен,
         # профиль не записываем и не тратим время на старте.
@@ -5333,6 +5534,8 @@ class VoiceAssistant:
 
     def stop(self):
         self.is_recording = False
+        if self.robot_input:
+            self.interrupt_robot_speech()
         if self._capture_proc is not None:
             try:
                 self._capture_proc.terminate()
@@ -5358,6 +5561,7 @@ def build_assistant(
     base_url: str = None,
     username: str = None,
     password: str = None,
+    robot_input: bool = False,
 ) -> "VoiceAssistant":
     """
     Собирает ассистента со всеми зависимостями (RAG, TTS, VAD).
@@ -5377,7 +5581,7 @@ def build_assistant(
     if not rag.login():
         raise RuntimeError("Не удалось войти в WebRAgent (проверьте, что сервис запущен).")
 
-    vad = SileroVAD(sample_rate=SAMPLE_RATE, threshold=vad_threshold)
+    vad = None if robot_input else SileroVAD(sample_rate=SAMPLE_RATE, threshold=vad_threshold)
 
     return VoiceAssistant(
         rag_client=rag,
@@ -5461,7 +5665,10 @@ def main():
         "--web-host", default=None,
         help="Адрес веб-пульта (0.0.0.0 — доступ с других устройств)"
     )
+    parser.add_argument("--robot-input", action="store_true", help="Принимать текст и команды H1 через SSH в режиме --web")
     args = parser.parse_args()
+    if args.robot_input and not args.web:
+        parser.error("--robot-input используется с --web")
 
     # Если задан прокси — применяем его ко всем исходящим запросам процесса
     # (requests в RAGClient/Ollama читают переменные окружения).
@@ -5479,6 +5686,8 @@ def main():
         import valera_web
 
         argv = ["valera_web.py", "--stt", args.stt]
+        if args.robot_input:
+            argv.append("--robot-input")
         if args.web_port:
             argv += ["--port", str(args.web_port)]
         if args.web_host:

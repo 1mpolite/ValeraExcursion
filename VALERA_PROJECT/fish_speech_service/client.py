@@ -74,7 +74,8 @@ class FishSpeechClient:
             "low_latency": bool(streaming),
             "stream_start_buffer_ms": 180,
             # Буферизованный HTTP-ответ остаётся единым даже для нескольких окон.
-            "stream_decode_stride_frames": 4 if streaming else stride,
+            # У длинных фраз больше запас звука и меньше вызовов декодера.
+            "stream_decode_stride_frames": (43 if len(text) > 125 else 22) if streaming else stride,
             "codec_decode_context_frames": context,
             "stream_holdback_frames": 8,
             "output_format": "pcm_s16le",
@@ -136,7 +137,7 @@ class FishSpeechClient:
             except requests.RequestException as exc:
                 raise FishSpeechError(f"Ошибка соединения с Fish Speech: {exc}") from exc
 
-    def _buffered_pcm(self, data: dict) -> bytes:
+    def _buffered_pcm(self, data: dict, on_pcm=None) -> bytes:
         # Повтор допустим только до начала воспроизведения. При потоковой
         # выдаче PCM повтор запроса мог бы продублировать уже произнесённые слова.
         waits = iter(BUSY_DELAYS)
@@ -144,8 +145,17 @@ class FishSpeechClient:
         while True:
             with self._session.post(
                 f"{self.base_url}/generate", files=self._multipart(data), timeout=TIMEOUT,
+                stream=on_pcm is not None,
             ) as response:
                 if response.ok:
+                    if on_pcm is not None and not low_memory:
+                        pcm = bytearray()
+                        for chunk in response.iter_content(chunk_size=16384):
+                            pcm.extend(chunk)
+                            if on_pcm(pcm) is False:
+                                # Запись уже перебили. Незавершённое аудио не кэшируем.
+                                raise FishSpeechError("Синтез отменён")
+                        return bytes(pcm)
                     return response.content
                 status = response.status_code
                 detail = response.text[:500]
@@ -163,11 +173,11 @@ class FishSpeechClient:
 
     def synthesize(self, text: str, speaker: Optional[str] = None, sample_rate: int = SAMPLE_RATE,
                    speed: float = 1.0, emotion: Optional[dict] = None, *,
-                   use_cache: bool = False) -> Optional[bytes]:
+                   use_cache: bool = False, on_pcm=None) -> Optional[bytes]:
         """Return a complete PCM16 response for callers that need a finite buffer."""
         del speaker, sample_rate, speed  # S2 uses the owner's reference and codec-native rate.
         with self._lock:
-            data = self._request_args(text, emotion, streaming=False)
+            data = self._request_args(text, emotion, streaming=on_pcm is not None)
             cache_key = None
             if use_cache:
                 # The request text already includes the Fish Speech emotion tag.
@@ -179,13 +189,13 @@ class FishSpeechClient:
                 else:
                     cache_key = (
                         self.base_url, str(profile.resolve()), info.st_ino,
-                        info.st_mtime_ns, info.st_size, data["text"], data["params"],
+                        info.st_mtime_ns, info.st_size, data["text"], SAMPLE_RATE,
                     )
                     if cache_key in self._pcm_cache:
                         self._pcm_cache.move_to_end(cache_key)
                         return self._pcm_cache[cache_key]
             try:
-                pcm = self._buffered_pcm(data)
+                pcm = self._buffered_pcm(data, on_pcm)
                 try:
                     check_pcm(pcm, SAMPLE_RATE)
                 except ValueError as exc:

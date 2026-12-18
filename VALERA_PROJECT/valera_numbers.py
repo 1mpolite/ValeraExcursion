@@ -7,6 +7,33 @@ from num2words import num2words
 
 _MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
 _AMOUNT = r"(?<!\d)(?:\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?:[.,]\d+)?"
+_GENITIVE_PREFIX = r"\b(?:от|до|около|порядка|свыше|более|менее)\s+"
+_GENITIVE = {
+    num2words(n, lang="ru"): num2words(n, lang="ru", case="genitive")
+    for n in (*range(20), *range(20, 100, 10), *range(100, 1000, 100))
+}
+_GENITIVE.update({"одна": "одной", "две": "двух"})
+_NUMBER_WORD = "(?:" + "|".join(_GENITIVE) + ")"
+_WORD_AMOUNT = re.compile(
+    rf"({_GENITIVE_PREFIX})({_NUMBER_WORD}(?:\s+{_NUMBER_WORD}){{0,2}})\s+"
+    r"(процент(?:ов|а)?|рубл(?:ь|я|ей)|тысяч[аи]?|балл(?:а|ов)?)\b", re.I)
+
+
+def _decline_words(match):
+    """Исправляет уже написанное моделью «до двадцать пять процентов»."""
+    words = match[2].casefold().split()
+    single = words[-1] in {"один", "одна"}
+    noun = match[3].casefold()
+    if noun.startswith("тысяч"):
+        words[-1] = {"один": "одна", "два": "две"}.get(words[-1], words[-1])
+        unit = "тысячи" if single else "тысяч"
+    elif noun.startswith("рубл"):
+        unit = "рубля" if single else "рублей"
+    elif noun.startswith("балл"):
+        unit = "балла" if single else "баллов"
+    else:
+        unit = "процента" if single else "процентов"
+    return match[1] + " ".join(_GENITIVE[w] for w in words) + " " + unit
 
 
 def _ordinal(value, **forms):
@@ -14,6 +41,7 @@ def _ordinal(value, **forms):
 
 
 def spoken_numbers(text):
+    text = _WORD_AMOUNT.sub(_decline_words, text)
     if not re.search(r"\d", text):
         return text
 
@@ -59,12 +87,12 @@ def spoken_numbers(text):
 
     def amount(match):
         value = Decimal("".join(match[0].split()).replace(",", "."))
-        case = "genitive" if re.search(r"\b(?:от|до|около|свыше)\s+$", match.string[:match.start()], re.I) else "nominative"
+        case = "genitive" if re.search(_GENITIVE_PREFIX + "$", match.string[:match.start()], re.I) else "nominative"
         return num2words(value, lang="ru", case=case)
 
     def price(match):
         value = Decimal("".join(match[1].split()).replace(",", "."))
-        if re.search(r"\b(?:от|до|около|порядка|свыше)\s+$", match.string[:match.start()], re.I):
+        if re.search(_GENITIVE_PREFIX + "$", match.string[:match.start()], re.I):
             def genitive(n, gender, one, many):
                 unit = one if n % 10 == 1 and n % 100 != 11 else many
                 return num2words(n, lang="ru", case="genitive", gender=gender) + " " + unit
@@ -82,10 +110,13 @@ def spoken_numbers(text):
     text = re.sub(r"(?<!\w)[−-](?=\d)", "минус ", text)
     def percent(match):
         number = Decimal("".join(match[1].split()).replace(",", "."))
+        if number % 1 == 0 and re.search(_GENITIVE_PREFIX + "$", match.string[:match.start()], re.I):
+            ending = "процента" if _percent_unit(int(number)) == "процент" else "процентов"
+            return num2words(int(number), lang="ru", case="genitive") + " " + ending
         ending = "процента" if number % 1 else _percent_unit(int(number))
         return num2words(number, lang="ru") + " " + ending
 
-    text = re.sub("(" + _AMOUNT + r")\s*%", percent, text)
+    text = re.sub("(" + _AMOUNT + r")\s*(?:%|процент(?:а|ов)?\b)", percent, text, flags=re.I)
     return re.sub(_AMOUNT, amount, text)
 
 

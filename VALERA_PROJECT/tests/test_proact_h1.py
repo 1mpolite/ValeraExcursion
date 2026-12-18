@@ -53,6 +53,45 @@ class GestureTransitions(unittest.TestCase):
         self.playback = h1.GesturePlayback(h1.np.zeros(8))
         self.frames = h1.np.ones((30, 8))
 
+    def test_append_extends_pending_and_active_only_with_matching_token(self):
+        with patch.dict(sys.modules, {"proact_h1": h1, "realtime_client": Mock()}):
+            from h1_gestures.proact_live import ConversationMotion, audio_windows
+        state = ConversationMotion(Mock(home=h1.np.zeros(8)))
+        received = []
+
+        def generate(source, rate, cue, cancelled):
+            for block, last in audio_windows(source, rate):
+                received.append((block, last))
+                yield self.frames
+
+        state.generate = generate
+        rate = 16000
+        head = b"\x01\x00" * (rate * 2)
+        middle = b"\x02\x00" * (rate * 2)
+        end = b"\x03\x00" * rate
+        token = state.prepare(bytes(rate // 2) + head, rate, "explain", more=True)
+        self.assertFalse(state.append("wrong", middle, rate, False))
+        self.assertFalse(state.append(token, middle, rate * 2, False))
+        self.assertFalse(state.append(token, end, rate, False))
+        self.assertTrue(state.append(token, middle, rate, False))
+        self.assertIsNone(state.playback.frames)
+        origin = h1.time.monotonic()
+        self.assertTrue(state.command("sync", token, origin))
+        self.assertTrue(state.append(token, end, rate, True))
+        self.assertFalse(state.append(token, end, rate, True))
+        self.assertTrue(state.generate_lock.acquire(timeout=1))
+        state.generate_lock.release()
+        self.assertEqual(received, [(head, False), (middle, False), (end, True)])
+        self.assertAlmostEqual(state.playback.started, origin + .25)
+        self.assertAlmostEqual(state.playback.speech_end, origin + 5.25)
+        self.assertTrue(state.command("finish", token))
+        self.assertFalse(state.append(token, end, rate, True))
+        token = state.prepare(head, rate, "explain", more=True)
+        self.assertTrue(state.command("cancel", token))
+        self.assertTrue(state.generate_lock.acquire(timeout=1))
+        state.generate_lock.release()
+        self.assertFalse(state.append(token, end, rate, True))
+
     def test_prepare_starts_with_first_window_and_appends_without_restarting(self):
         with patch.dict(sys.modules, {"proact_h1": h1, "realtime_client": Mock()}):
             from h1_gestures.proact_live import ConversationMotion

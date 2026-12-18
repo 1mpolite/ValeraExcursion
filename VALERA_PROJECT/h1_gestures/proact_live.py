@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import os
+import queue
 import sys
 import threading
 import time
@@ -37,6 +38,32 @@ class MotionTurn:
     cancelled: threading.Event = field(default_factory=threading.Event)
     poses: np.ndarray | None = None
     error: Exception | None = None
+    incoming: queue.Queue | None = None
+    rate: int = 0
+    sealed: bool = True
+
+    def windows(self):
+        deadline = time.monotonic() + 10
+        while not self.cancelled.is_set():
+            try:
+                pcm, last = self.incoming.get(timeout=0.1)
+            except queue.Empty:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Не поступило продолжение звука")
+                continue
+            yield pcm, last
+            if last:
+                return
+            deadline = time.monotonic() + 10
+
+
+def audio_windows(pcm, rate):
+    """Два режима ввода дают одну последовательность окон для одного WebSocket."""
+    if isinstance(pcm, MotionTurn):
+        yield from pcm.windows()
+    else:
+        for start in range(0, len(pcm), rate * 4):
+            yield pcm[start:start + rate * 4], start + rate * 4 >= len(pcm)
 
 
 class ConversationMotion:
@@ -65,10 +92,10 @@ class ConversationMotion:
             self.send("system", {"type": "slow_thinking", "slow_thinking": {
                 "clip_texts": {"intent": cue, "pose": "Standing in place", "motion": cue},
                 "motivation_score": 4, "motion_length": 2, "timestamp_ms": int(time.time()*1000)}})
-            for index, start in enumerate(range(0, len(pcm), rate * 4), 1):
+            for index, (piece, last) in enumerate(audio_windows(pcm, rate), 1):
                 if cancelled.is_set():
                     return
-                piece = pcm[start:start + rate * 4]
+                start = (index - 1) * rate * 4
                 wav = io.BytesIO()
                 with wave.open(wav, "wb") as w:
                     w.setparams((1, 2, rate, 0, "NONE", "not compressed"))
@@ -90,16 +117,27 @@ class ConversationMotion:
                 count = end_frame - round(FPS * start / (rate * 2))
                 if count or previous is None:
                     track = frames_for_speech(bvh_joint_radians(angles), max(1, count), has_text,
-                                              last_chunk=start + len(piece) == len(pcm),
+                                              last_chunk=last,
                                               window_frames=2 * FPS)
                     poses = self.arms.convert(track, previous)
                     previous = poses[-1]
                     yield poses
 
-    def prepare(self, pcm, rate, cue):
+    def prepare(self, pcm, rate, cue, *, more=False):
         nonzero = np.flatnonzero(np.frombuffer(pcm, dtype="<i2"))
         first, end = (int(nonzero[0]), int(nonzero[-1]) + 1) if nonzero.size else (0, len(pcm)//2)
+        if more:
+            # Прогрев устройства остаётся на общей шкале времени. Последующие
+            # окна продолжают тот же жест, без нового отсчёта и возврата рук.
+            if not rate * 4 <= len(pcm) <= rate * 6 or not nonzero.size:
+                raise ValueError("Неверное первое окно")
+            first, end = len(pcm) // 2 - rate * 2, len(pcm) // 2
         turn = MotionTurn((end-first) / rate, first / rate)
+        if more:
+            turn.incoming = queue.Queue()
+            turn.rate = rate
+            turn.sealed = False
+            turn.incoming.put((pcm[2*first:], False))
         with self.lock:
             if self.pending is not None:
                 self.pending.cancelled.set()
@@ -112,13 +150,15 @@ class ConversationMotion:
                 with self.generate_lock:
                     if turn.cancelled.is_set():
                         return
-                    with closing(self.generate(pcm[2*first:2*end], rate, cue, turn.cancelled)) as chunks:
+                    source = turn if more else pcm[2*first:2*end]
+                    with closing(self.generate(source, rate, cue, turn.cancelled)) as chunks:
                         for poses in chunks:
                             with self.lock:
                                 if turn.cancelled.is_set():
                                     break
                                 turn.poses = poses if turn.poses is None else np.concatenate((turn.poses, poses))
-                                if self.active is turn:
+                                if self.active is turn and self.playback.frames is not None:
+                                    self.playback.speech_end = self.playback.started + turn.duration
                                     self.playback.update_track(turn.poses)
                                 turn.ready.set()
             except Exception as exc:
@@ -140,6 +180,21 @@ class ConversationMotion:
                     self.pending = None
                 raise RuntimeError("Первое окно жеста недоступно") from turn.error
         return turn.token
+
+    def append(self, token, pcm, rate, last):
+        """Добавление звука не запускает движение. Старт разрешён только по sync."""
+        with self.lock:
+            turn = next((t for t in (self.pending, self.active) if t and t.token == token), None)
+            if (not turn or turn.sealed or turn.cancelled.is_set() or turn.error
+                    or rate != turn.rate or not pcm or len(pcm) % 2
+                    or not last and len(pcm) != rate * 4
+                    or turn.duration + len(pcm) / (rate * 2) > 120):
+                return False
+            turn.duration += len(pcm) / (rate * 2)
+            turn.sealed = last
+            for chunk, end in audio_windows(pcm, rate):
+                turn.incoming.put((chunk, last and end))
+            return True
 
     def pose(self):
         with self.lock:
@@ -195,7 +250,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.physical and (self.headers.get("X-Valera-Output") != "physical-h1"
                                          or self.path.startswith("/play/")):
                 return self.send_error(403)
-            if self.path == "/prepare":
+            if self.path == "/prepare" or self.path.startswith("/append/"):
                 rate = int(self.headers["X-Sample-Rate"])
                 length = int(self.headers["Content-Length"])
                 if not 8000 <= rate <= 96000 or not 0 < length <= rate * 2 * 120 or length % 2:
@@ -204,7 +259,14 @@ class Handler(BaseHTTPRequestHandler):
                 pcm = self.rfile.read(length)
                 if len(pcm) != length:
                     return self.send_error(400)
-                result = state.prepare(pcm, rate, self.headers.get("X-Cue", "Explain to a visitor")).encode()
+                more = self.headers.get("X-Valera-More") == "1"
+                if self.path == "/prepare":
+                    result = state.prepare(pcm, rate, self.headers.get("X-Cue", "Explain to a visitor"),
+                                           more=more).encode()
+                elif state.append(self.path.removeprefix("/append/"), pcm, rate, last=not more):
+                    result = b"OK"
+                else:
+                    return self.send_error(409)
             else:
                 operation, _, token = self.path.lstrip("/").partition("/")
                 origin = float(self.headers["X-Audio-Origin"]) if operation == "sync" else None

@@ -6,11 +6,11 @@
   LLM   — языковая модель в Ollama: генерация упирается в пропускную способность памяти,
           поэтому ей достаётся САМАЯ БЫСТРАЯ карта с достаточным запасом памяти;
   Fish Speech — синтез речи (около 7 ГБ для модели Q4);
-  ASR   — распознавание речи + запасной Silero (≈1–2 ГБ) в процессе ассистента.
+  ASR   — распознавание и Silero на сервере в dev. В prod они работают на CPU робота.
 
-Карт две и больше: LLM — на самой быстрой, Fish Speech — на следующей, ASR — на третьей
-(если карт две, ASR делит карту с Fish Speech: распознавание и синтез идут не одновременно).
-Одна карта: всё на ней. Переопределение: LLM_GPU, FISH_SPEECH_GPU, ASR_GPU (индексы nvidia-smi),
+Fish Speech по умолчанию использует основную карту LLM. Для локального ASR
+по возможности выбирается другая карта. Переопределение через
+LLM_GPU, FISH_SPEECH_GPU, ASR_GPU (индексы nvidia-smi),
 LLM_SPREAD=1 — растянуть LLM на все карты (нужно только для моделей, не влезающих в одну).
 
 Скорость карты оцениваем по номеру модели в названии (RTX 5070 Ti быстрее 5060 Ti: у неё шире
@@ -110,13 +110,15 @@ def main():
     fish = os.getenv("FISH_SPEECH_GPU") or llm
     asr_candidates = ([g["idx"] for g in gpus if g["idx"] != fish]
                       if spread else [i for i in rest if i != fish])
-    asr = os.getenv("ASR_GPU") or (asr_candidates[0] if asr_candidates else fish)
+    remote = os.getenv("VALERA_MODE") == "prod"
+    asr = "" if remote else os.getenv("ASR_GPU") or (asr_candidates[0] if asr_candidates else fish)
     llm_visible = ",".join(g["idx"] for g in gpus) if spread else llm
     print(f"export GPU_COUNT={len(gpus)} LLM_GPU={llm} FISH_SPEECH_GPU={fish} ASR_GPU={asr} "
           f"LLM_VISIBLE={llm_visible} LLM_SPREAD={'1' if spread else '0'}")
     names = {g["idx"]: g["name"] for g in gpus}
-    print(f"# LLM → GPU {llm} ({names[llm]}{', растянута на все' if spread else ''}); "
-          f"Fish Speech → GPU {fish} ({names[fish]}); ASR+Silero → GPU {asr} ({names[asr]})", file=sys.stderr)
+    recognition = "CPU робота H1" if remote else f"GPU {asr} ({names[asr]})"
+    print(f"# LLM → GPU {llm} ({names[llm]}{', растянута на все' if spread else ''}), "
+          f"Fish Speech → GPU {fish} ({names[fish]}), ASR+Silero → {recognition}", file=sys.stderr)
 
 
 if __name__ == "__main__":

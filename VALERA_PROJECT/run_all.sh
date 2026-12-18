@@ -2,9 +2,11 @@
 # run_all.sh – объединённый запуск WebRAgent (Docker) + Ollama + TTS
 # ============================================================================
 #
-#   ./run_all.sh [talk|voice|voice-fast|web|gui|kb-ingest|kb-check|reset] [опции]
+#   ./run_all.sh [dev|prod|talk|voice|voice-fast|web|gui|kb-ingest|kb-check|reset] [опции]
 #
 # Режимы:
+#   dev           — веб-пульт, микрофон и распознавание на ПК, без команд H1
+#   prod          — веб-пульт на ПК, микрофон и распознавание на H1
 #   talk          — (по умолчанию) стек без приложения: поднимает WebRAgent,
 #                   Ollama и TTS и держит их запущенными до Ctrl+C.
 #   voice         — voice_assistant.py (с подтверждением вопроса)
@@ -28,12 +30,13 @@
 #   --no-auto-vad   — выключить авто-регулировку чувствительности (ручной порог)
 #   --web-port N    — (только web) порт веб-пульта (по умолчанию 8137)
 #   --web-host H    — (только web) адрес веб-пульта; 0.0.0.0 — доступ из сети
+#   --robot-input   — (только web) принимать готовые фразы и команды H1 через SSH
 #   --with-full     — (только kb-ingest) залить и полный документ базы знаний
 #   --reset-kb      — (только kb-ingest) пересоздать коллекцию «МИРЭА» с нуля
 #   --no-kb-check   — не проверять полноту базы знаний при старте
 #   --no-kb-fix     — при неполной базе только предупредить, не перезаливать
 #   --chats         — (только reset) удалить все чаты WebRAgent из MongoDB
-#   --dry-run       — (только reset) показать, что будет удалено
+#   --dry-run       — dev/prod показывают настройки без запуска, reset показывает план очистки
 #   --yes           — (только reset) без вопроса-подтверждения
 #   --proxy URL     — HTTP-прокси для исходящих запросов (SearXNG→поисковики,
 #                     приложение, Ollama). Пример: --proxy http://127.0.0.1:12334
@@ -53,6 +56,43 @@ set -e
 
 # Пути к проектам (относительно папки скрипта)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUN_MODE="${1:-talk}"
+EXTRA_ARGS="${*:2}"
+ROBOT_INPUT=0
+if [[ " $EXTRA_ARGS " == *" --robot-input "* ]]; then
+    if [[ "$RUN_MODE" != web && "$RUN_MODE" != prod ]]; then
+        echo "Ввод с H1 доступен в режиме prod. Используйте ./run_all.sh prod" >&2
+        exit 1
+    fi
+    ROBOT_INPUT=1
+fi
+
+# Разбираем профиль до блокировки и запуска сервисов. Старые команды web сохраняются.
+case "$RUN_MODE" in
+    dev|prod|web)
+        if [[ "$RUN_MODE" == prod || "$ROBOT_INPUT" == 1 ]]; then
+            export VALERA_MODE=prod VALERA_H1_SIM=0
+            if [[ "$ROBOT_INPUT" == 0 ]]; then
+                EXTRA_ARGS="--robot-input $EXTRA_ARGS"
+            fi
+            ROBOT_INPUT=1
+        else
+            export VALERA_MODE=dev VALERA_ROBOT_GESTURES=0 VALERA_PROACT_H1=0
+        fi
+        RUN_MODE=web
+        echo "  Профиль Валеры — $VALERA_MODE"
+        if [[ " $EXTRA_ARGS " == *" --dry-run "* ]]; then
+            echo "  ROBOT_INPUT=$ROBOT_INPUT VALERA_H1_SIM=${VALERA_H1_SIM:-0}"
+            echo "  VALERA_ROBOT_GESTURES=${VALERA_ROBOT_GESTURES:-0} VALERA_PROACT_H1=${VALERA_PROACT_H1:-0}"
+            exit 0
+        fi
+        if [[ "$ROBOT_INPUT" == 1 && ! -s "$SCRIPT_DIR/robot_input/.input-key" ]]; then
+            echo "Сначала создайте ключ командой python3 robot_input/client.py --init-key" >&2
+            exit 1
+        fi
+        ;;
+esac
+
 # Все режимы управляют одним Docker Compose. Держим блокировку каталога
 # проекта до завершения cleanup, включая запуск из другого терминала.
 exec 9<"$SCRIPT_DIR"
@@ -93,10 +133,6 @@ MIC_ENV_NAME="mic_to_text_env"
 MODELFILE_PATH="$SCRIPT_DIR/Modelfile"
 #OLLAMA_MODEL_NAME="valera_live:latest"
 OLLAMA_MODEL_NAME="true_valera:latest"
-
-# Режим запуска и доп. аргументы
-RUN_MODE="${1:-talk}"
-EXTRA_ARGS="${*:2}"
 
 # Разбираем флаг --keep-ollama (не перезапускать чужую Ollama)
 KEEP_OLLAMA=0
@@ -335,7 +371,10 @@ ensure_model() {
 # CUDA_VISIBLE_DEVICES, поэтому они не мешают друг другу. Переопределение:
 #   LLM_GPU=0 FISH_SPEECH_GPU=1 ASR_GPU=1 ./run_all.sh web      LLM_SPREAD=1 — LLM на все карты.
 LLM_VISIBLE=""
-ASR_GPU=""
+ASR_GPU="${ASR_GPU:-}"
+if [[ "$ROBOT_INPUT" == 1 ]]; then
+    ASR_GPU=""
+fi
 plan_gpus() {
     export CUDA_DEVICE_ORDER=PCI_BUS_ID          # индексы nvidia-smi = индексы CUDA
     command -v nvidia-smi >/dev/null 2>&1 || { echo "  [GPU] nvidia-smi не найден — раскладка по картам пропущена."; return 0; }
@@ -490,7 +529,9 @@ echo "  Запуск единого стека: WebRAgent + Ollama + TTS"
 echo "  Режим: $RUN_MODE"
 echo "  Аргументы: $EXTRA_ARGS"
 # Модель распознавания речи: Kairos — лёгкая и быстрая
-if [[ "$EXTRA_ARGS" == *"--stt"* ]]; then
+if [[ "$ROBOT_INPUT" == 1 ]]; then
+    echo "  Ввод с H1, локальный микрофон отключён."
+elif [[ "$EXTRA_ARGS" == *"--stt"* ]]; then
     echo "  STT: Kairos (лёгкая, быстрая)"
 fi
 echo "============================================"
@@ -508,6 +549,9 @@ docker info >/dev/null
 case "$RUN_MODE" in
     web|voice|voice-fast|gui)
         for command_name in arecord aplay; do
+            if [[ "$ROBOT_INPUT" == 1 && "$command_name" == arecord ]]; then
+                continue
+            fi
             command -v "$command_name" >/dev/null || {
                 echo "Не найдена команда $command_name. Установите alsa-utils." >&2
                 exit 1
